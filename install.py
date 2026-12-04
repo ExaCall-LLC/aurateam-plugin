@@ -7,12 +7,16 @@ its plugin folder), fills in that location, and registers it with the app. Stand
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -30,21 +34,96 @@ def destination(app: str) -> Path:
     return Path(os.environ.get("AURATEAM_HOME") or Path.home() / ".aurateam") / "plugin" / app
 
 
-def place(package: Path, target: Path) -> None:
-    """Copy a released package to where it will live and write that path into it."""
-    if target.exists() and any(target.iterdir()):
-        if not (target / MARKER).is_file():
-            raise SystemExit(f"{target} exists and is not an AuraTeam package: remove it yourself first.")
-        shutil.rmtree(target)
-    shutil.copytree(package, target, dirs_exist_ok=True)
-    here = str(target.resolve())
-    for path in target.rglob("*"):
+VERSIONS = ".versions"  # beside the pointer: one folder per installed version
+KEPT_VERSIONS = 3  # an app that is still running keeps using the folder it started from
+
+
+def stable(target: Path) -> Path:
+    """The path written into app settings: the pointer itself, never the version folder behind it."""
+    return target.parent.resolve() / target.name
+
+
+def write_atomic(path: Path, data: str | bytes, mode: int | None = None) -> None:
+    """Replace a file in one step (temporary file beside it, then rename), keeping its permissions. A link stays a link:
+    what it points to is replaced."""
+    real = path.resolve() if path.is_symlink() else path
+    if mode is None:
+        mode = stat.S_IMODE(real.stat().st_mode) if real.is_file() else 0o644
+    handle, temporary = tempfile.mkstemp(prefix=f".{real.name}.", suffix=".tmp", dir=real.parent)
+    try:
+        with os.fdopen(handle, "wb") as out:
+            out.write(data.encode() if isinstance(data, str) else data)
+        os.chmod(temporary, mode)
+        os.replace(temporary, real)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def is_ours(target: Path) -> bool:
+    if target.is_symlink():
+        return Path(os.readlink(target)).parent == stable(target).parent / VERSIONS / target.name
+    return not target.exists() or (target.is_dir() and (not any(target.iterdir()) or (target / MARKER).is_file()))
+
+
+def fill(tree: Path, here: str) -> None:
+    """Write the place the package will be used from into it."""
+    for path in tree.rglob("*"):
         if path.suffix not in (".json", ".md") or not path.is_file():
             continue
         text = path.read_text()
         if PLACEHOLDER in text:
             value = json.dumps(here)[1:-1] if path.suffix == ".json" else here
             path.write_text(text.replace(PLACEHOLDER, value))
+
+
+def place(package: Path, target: Path, in_place: bool = False) -> None:
+    """Put a released package where it will live, without ever removing a folder an app may be using.
+
+    Normally into a new folder under ``.versions``, with ``target`` switched to it in one step. ``in_place`` (for an
+    app that does not follow a linked folder): each file is replaced one by one inside ``target``."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not is_ours(target):
+        raise SystemExit(f"{target} exists and is not an AuraTeam package: remove it yourself first.")
+    here = str(stable(target))
+    if in_place:
+        with tempfile.TemporaryDirectory() as temporary:
+            staged = Path(temporary) / "package"
+            shutil.copytree(package, staged)
+            fill(staged, here)
+            wanted = {p.relative_to(staged) for p in staged.rglob("*") if p.is_file()}
+            for name in sorted(wanted):
+                (target / name).parent.mkdir(parents=True, exist_ok=True)
+                write_atomic(target / name, (staged / name).read_bytes(), stat.S_IMODE((staged / name).stat().st_mode))
+            for old in [p for p in target.rglob("*") if p.is_file() and p.relative_to(target) not in wanted]:
+                old.unlink()
+        return
+    store = stable(target).parent / VERSIONS / target.name
+    store.mkdir(parents=True, exist_ok=True)
+    new = store / str(time.time_ns())
+    shutil.copytree(package, new)
+    fill(new, here)
+    if target.is_dir() and not target.is_symlink():  # the layout of 0.1.0: kept as an earlier version
+        os.rename(target, store / "0")
+    pointer = target.parent / f".{target.name}.new-{time.time_ns()}"
+    os.symlink(new, pointer)
+    os.replace(pointer, target)
+    for old in sorted((p for p in store.iterdir() if p != new), key=lambda p: int(p.name))[: 1 - KEPT_VERSIONS]:
+        shutil.rmtree(old)
+
+
+def remove_placed(target: Path) -> None:
+    """Take an installed package away, versions and all; a folder that is not ours stays."""
+    if not is_ours(target):
+        return
+    if target.is_symlink():
+        target.unlink()
+        store = stable(target).parent / VERSIONS / target.name
+        shutil.rmtree(store, ignore_errors=True)
+        if store.parent.is_dir() and not any(store.parent.iterdir()):
+            store.parent.rmdir()
+    elif (target / MARKER).is_file():
+        shutil.rmtree(target)
 
 
 def run(*cmd: str, check: bool = True) -> None:
@@ -60,17 +139,17 @@ def backup(path: Path) -> Path:
 
 
 def read_json(path: Path) -> Any:
-    """A settings file as data. One this cannot parse (comments, a typo) is refused and left alone."""
+    """A settings file as data. One this cannot read or parse (comments, a typo) is refused and left alone."""
     try:
         return json.loads(path.read_text())
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         raise SystemExit(
             f"{path} is not plain JSON (comments or an error), so it was NOT changed: edit it by hand."
         ) from exc
 
 
-def write_data(path: Path, data: Any) -> None:
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+def write_data(path: Path, data: Any, mode: int | None = None) -> None:
+    write_atomic(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", mode)
 
 
 def enable_antigravity(config: Path) -> None:
@@ -80,6 +159,8 @@ def enable_antigravity(config: Path) -> None:
         raise SystemExit(
             f"{config} has an unexpected shape, so it was NOT changed: enable the aurateam plugin by hand."
         )
+    if data.get("plugins", {}).get("aurateam") == {"enabled": True}:
+        return
     if config.exists():
         backup(config)
     data.setdefault("plugins", {})["aurateam"] = {"enabled": True}
@@ -87,122 +168,347 @@ def enable_antigravity(config: Path) -> None:
     write_data(config, data)
 
 
+def opencode_entry_text(package: Path) -> str:
+    return f"export {{ default }} from {json.dumps((stable(package) / 'index.js').as_uri())}\n"
+
+
 def write_opencode_entry(entry: Path, package: Path) -> None:
-    text = f"export {{ default }} from {json.dumps((package / 'index.js').resolve().as_uri())}\n"
-    if entry.exists() and entry.read_text() != text:
+    text = opencode_entry_text(package)
+    if entry.exists() and entry.read_text(errors="replace") == text:
+        return
+    if entry.exists():
         print(f"Kept the earlier {entry.name} as {backup(entry).name}.")
-    entry.write_text(text)
+    write_atomic(entry, text)
 
 
 # ── The earlier hand setup ──────────────────────────────────
+# Only what is recognisably the hand setup is touched: a command that IS one of its two programs, a skill folder that
+# IS one of its copies. Everything else, and anything of an unexpected shape, is left alone.
 
-OLD_HOOK = "/.local/bin/aurateam-inbox"
-OLD_BRIDGE = "/.local/bin/aurateam-mcp"
+OLD_HOOKS = ("aurateam-inbox-hook", "aurateam-inbox")
+OLD_BRIDGE = ("aurateam-mcp",)
+HOOK_HINT = ".local/bin/aurateam-inbox"  # only to say "look at this by hand" about a file that cannot be parsed
+BRIDGE_HINT = ".local/bin/aurateam-mcp"
+# The skill copies it made, and the files each consists of.
+OLD_SKILLS = {"aurateam-home": {"SKILL.md"}, "aurateam-connect": {"SKILL.md", "connect.py", "key-helper.sh"}}
+SKILL_NAME = re.compile(r"\A---\n(?:(?!---\n).*\n)*?name:[ \t]*[\"']?([A-Za-z0-9_-]+)[\"']?[ \t]*\n")
 Found = tuple[str, "Callable[[Path], None] | None"]  # what it is; how to remove it (None: by hand)
+
+
+def is_old_program(value: Any, home: Path, names: tuple[str, ...]) -> bool:
+    """``value`` is exactly the path of one of the old programs (``~`` and ``$HOME`` allowed)."""
+    if not isinstance(value, str):
+        return False
+    for prefix in ("~/", "$HOME/", "${HOME}/"):
+        if value.startswith(prefix):
+            value = f"{home}/{value[len(prefix) :]}"
+    return value in {str(home / ".local" / "bin" / name) for name in names}
+
+
+def runs_old_hook(command: Any, home: Path) -> bool:
+    """A hook's command line whose program is one of the old scripts."""
+    if not isinstance(command, str):
+        return False
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    return bool(words) and is_old_program(words[0], home, OLD_HOOKS)
+
+
+def unique_name(path: Path) -> str:
+    """Several apps keep a ``skills`` folder: the backup's name says which one it came from."""
+    return "-".join(part.lstrip(".") for part in path.parts[-3:])
 
 
 def move_away(path: Path) -> Callable[[Path], None]:
     def remove(store: Path) -> None:
-        shutil.move(str(path), str(store / f"{path.parent.name}-{path.name}"))
+        shutil.move(str(path), str(store / unique_name(path)))
 
     return remove
 
 
-def strip_hooks(data: Any) -> Any:
-    """The same settings without the entries that run the old scripts, and without what that leaves empty."""
+def strip_entries(data: Any, home: Path) -> Any:
+    """Hook settings without the entries that run the old scripts, and without what removing them leaves empty."""
     if isinstance(data, list):
         kept = []
         for item in data:
-            if isinstance(item, dict) and OLD_HOOK in str(item.get("command", "")):
+            if isinstance(item, dict) and runs_old_hook(item.get("command"), home):
                 continue
-            stripped = strip_hooks(item)
-            if isinstance(item, dict) and item.get("hooks") and not stripped.get("hooks"):
+            stripped = strip_entries(item, home)
+            if stripped != item and isinstance(item, dict) and item.get("hooks") and not stripped.get("hooks"):
                 continue  # a group of old entries only
             kept.append(stripped)
         return kept
     if isinstance(data, dict):
         result = {}
         for name, value in data.items():
-            stripped = strip_hooks(value)
-            if not (value and stripped in ([], {})):
+            stripped = strip_entries(value, home)
+            if stripped == value or stripped not in ([], {}):
                 result[name] = stripped
         return result
     return data
 
 
+def expect(value: Any, kind: type) -> Any:
+    if not isinstance(value, kind):
+        raise ValueError("unexpected shape")
+    return value
+
+
 def edit_json(path: Path, change: Callable[[Any], Any]) -> Callable[[Path], None]:
     def remove(store: Path) -> None:
-        shutil.copy2(path, store / f"{path.parent.name}-{path.name}")
-        write_data(path, change(read_json(path)))
+        data = read_json(path)
+        changed = change(copy.deepcopy(data))
+        if changed != data:
+            shutil.copy2(path, store / unique_name(path))
+            write_data(path, changed)
 
     return remove
 
 
-def old_json(path: Path, marker: str, label: str, change: Callable[[Any], Any]) -> list[Found]:
-    if not path.is_file() or marker not in path.read_text(errors="replace"):
+def old_json(path: Path, hint: str, label: str, change: Callable[[Any], Any]) -> list[Found]:
+    """An item only if ``change`` would really change this file."""
+    if not path.is_file():
         return []
     try:
-        json.loads(path.read_text())
+        raw = path.read_text()
+    except (OSError, ValueError):
+        return [(f"{path} could not be read: check it by hand", None)]
+    try:
+        data = json.loads(raw)
     except ValueError:
-        return [(f"{label} in {path} (not plain JSON: remove it by hand)", None)]
-    return [(f"{label} in {path}", edit_json(path, change))]
+        return [(f"{label} in {path} (not plain JSON: remove it by hand)", None)] if hint in raw else []
+    try:
+        changed = change(copy.deepcopy(data))
+    except (AttributeError, TypeError, KeyError, ValueError):
+        return [(f"{path} has an unexpected shape: check it by hand", None)]
+    return [(f"{label} in {path}", edit_json(path, change))] if changed != data else []
 
 
-def without_server(data: Any) -> Any:
-    if OLD_BRIDGE in str(data.get("mcpServers", {}).get("aurateam", "")):
-        del data["mcpServers"]["aurateam"]
-    return data
+def hooks_under_key(home: Path) -> Callable[[Any], Any]:
+    """Claude Code and Codex keep hooks under ``hooks``; nothing else of their settings is looked at."""
+
+    def change(data: Any) -> Any:
+        expect(data, dict)
+        if "hooks" in data:
+            data["hooks"] = strip_entries(expect(data["hooks"], dict), home)
+        return data
+
+    return change
 
 
-def codex_server(path: Path) -> list[Found]:
-    table = re.compile(r"^\[mcp_servers\.aurateam(\.[^\]]*)?\]\s*$")
-    if not path.is_file() or OLD_BRIDGE not in path.read_text(errors="replace"):
+def whole_hooks_file(home: Path) -> Callable[[Any], Any]:
+    return lambda data: strip_entries(expect(data, dict), home)
+
+
+def without_server(home: Path) -> Callable[[Any], Any]:
+    def change(data: Any) -> Any:
+        servers = expect(expect(data, dict).get("mcpServers", {}), dict)
+        server = servers.get("aurateam")
+        if isinstance(server, dict) and is_old_program(server.get("command"), home, OLD_BRIDGE):
+            del servers["aurateam"]
+        return data
+
+    return change
+
+
+BASIC = r'"(?:\\.|[^"\\])*"'  # a TOML basic string
+LITERAL = r"'[^']*'"
+TOML_STRING = re.compile(f"{BASIC}|{LITERAL}")
+TOML_HEADER = re.compile(r"^\s*\[\[?\s*([^\[\]]+?)\s*\]\]?\s*(#.*)?$")
+TOML_KEY = re.compile(f"{BASIC}|{LITERAL}|[A-Za-z0-9_-]+")
+TOML_COMMAND = re.compile(rf"^\s*command\s*=\s*({BASIC}|{LITERAL})\s*(#.*)?$")
+
+
+def toml_value(quoted: str) -> str:
+    if quoted.startswith('"'):
+        return str(json.loads(quoted))
+    return quoted[1:-1] if quoted.startswith("'") else quoted
+
+
+def toml_tables(text: str) -> list[tuple[tuple[str, ...], list[str]]]:
+    """The file cut into its tables (the first, unnamed one included), each with its lines exactly as written."""
+    if '"""' in text or "'''" in text:
+        raise ValueError("multi-line strings")
+    tables: list[tuple[tuple[str, ...], list[str]]] = [((), [])]
+    depth = 0
+    for line in text.splitlines(keepends=True):
+        header = TOML_HEADER.match(line.rstrip("\r\n")) if depth == 0 else None
+        if header:
+            keys = tuple(toml_value(key) for key in TOML_KEY.findall(header.group(1)))
+            tables.append((keys, [line]))
+            continue
+        code = TOML_STRING.sub('""', line).split("#")[0]
+        depth += code.count("[") + code.count("{") - code.count("]") - code.count("}")
+        tables[-1][1].append(line)
+    if depth:
+        raise ValueError("unbalanced brackets")
+    return tables
+
+
+def without_codex_server(text: str, home: Path) -> str:
+    """The file without the ``[mcp_servers.<name>]`` tables (and their sub-tables) whose OWN command is the old
+    bridge."""
+    tables = toml_tables(text)
+    old = set()
+    for keys, lines in tables:
+        if len(keys) == 2 and keys[0] == "mcp_servers":
+            for line in lines[1:]:
+                found = TOML_COMMAND.match(line.rstrip("\r\n"))
+                if found:
+                    value = toml_value(found.group(1))
+                    if is_old_program(value, home, OLD_BRIDGE):
+                        old.add(keys[1])
+    return "".join(
+        "".join(lines) for keys, lines in tables if not (keys[:1] == ("mcp_servers",) and keys[1:2] and keys[1] in old)
+    )
+
+
+def codex_server(path: Path, home: Path) -> list[Found]:
+    if not path.is_file():
         return []
+    try:
+        text = path.read_text()
+    except (OSError, ValueError):
+        return [(f"{path} could not be read: check it by hand", None)]
+    try:
+        if without_codex_server(text, home) == text:
+            return []
+    except ValueError:
+        unsure = (f"{path} is more than this installer can edit safely: check it by hand", None)
+        return [unsure] if BRIDGE_HINT in text else []
 
     def remove(store: Path) -> None:
-        shutil.copy2(path, store / "codex-config.toml")
-        kept, skipping = [], False
-        for line in path.read_text().splitlines(keepends=True):
-            if line.startswith("["):
-                skipping = bool(table.match(line.rstrip("\n")))
-            if not skipping:
-                kept.append(line)
-        path.write_text("".join(kept))
+        current = path.read_text()
+        changed = without_codex_server(current, home)
+        if changed != current:
+            shutil.copy2(path, store / unique_name(path))
+            write_atomic(path, changed)
 
-    return [(f"the old aurateam MCP server in {path}", remove)]
+    return [(f"the old bridge's MCP server in {path}", remove)]
 
 
-def hand_setup(app: str, home: Path) -> list[Found]:
-    """What the earlier hand setup left for ``app``: running it beside the plugin shows mail twice."""
+def extra_skill_names(home: Path) -> list[str]:
+    """Other skill copies the person's own sync made, named by them in ``~/.aurateam/old-skill-names``."""
+    path = home / ".aurateam" / "old-skill-names"
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            return []
+        lines = path.read_text().splitlines()
+    except (OSError, ValueError):
+        return []
+    return [x.strip() for x in lines if re.fullmatch(r"[a-z0-9][a-z0-9-]*", x.strip())]
+
+
+def is_old_copy(folder: Path) -> bool:
+    """The folder is that skill: its SKILL.md carries its name and, for ours, it holds nothing the copy never had."""
+    try:
+        name = SKILL_NAME.match((folder / "SKILL.md").read_text())
+        if not name or name.group(1) != folder.name:
+            return False
+        known = OLD_SKILLS.get(folder.name)
+        if known is None:
+            return True
+        extra = {
+            p.name for p in folder.iterdir() if p.name not in (".DS_Store", "__pycache__") and ".bak" not in p.name
+        }
+        return extra <= known
+    except (OSError, ValueError):
+        return False
+
+
+def skills(folder: Path, names: list[str], kept_because: str | None = None) -> list[Found]:
+    found: list[Found] = []
+    for name in names:
+        skill = folder / name
+        if not skill.is_dir():
+            continue
+        if not is_old_copy(skill):
+            found.append((f"{skill} (does not look like the old copy: left alone)", None))
+        elif kept_because:
+            found.append((f"{skill} ({kept_because})", None))
+        else:
+            found.append((f"the old skill copy {skill}", move_away(skill)))
+    return found
+
+
+def opencode_server(home: Path, desktop: bool) -> list[Found]:
+    """The old bridge in OpenCode's own MCP settings. With the desktop app, which gets no MCP server from the plugin,
+    the entry is pointed at the plugin's bridge instead of removed."""
+    bridge = str(home / ".aurateam" / "plugin" / "opencode" / "bin" / "aurateam-mcp")
+
+    def change(data: Any) -> Any:
+        servers = expect(expect(data, dict).get("mcp", {}), dict)
+        server = servers.get("aurateam")
+        command = server.get("command") if isinstance(server, dict) else None
+        if isinstance(command, list) and command and is_old_program(command[0], home, OLD_BRIDGE):
+            if desktop:
+                servers["aurateam"]["command"] = ["/usr/bin/python3", "-I", bridge]
+            else:
+                del servers["aurateam"]
+        return data
+
+    what = "the old bridge in OpenCode's aurateam MCP entry" + (" (to be pointed at the plugin's)" if desktop else "")
+    found: list[Found] = []
+    for name in ("opencode.json", "opencode.jsonc"):
+        found += old_json(home / ".config" / "opencode" / name, BRIDGE_HINT, what, change)
+    return found
+
+
+def hand_setup(app: str, home: Path, desktop_opencode: bool = True) -> list[Found]:
+    """What the earlier hand setup left for ``app``: running it beside the plugin shows mail twice. With the OpenCode
+    desktop app (``desktop_opencode``), the skill copies it reads stay."""
+    still = "kept: the OpenCode desktop app still needs it" if desktop_opencode else None
+    copies = [*OLD_SKILLS, *extra_skill_names(home)]
+    hooks = "the old inbox hooks"
     found: list[Found] = []
     if app == "claude-code":
-        found += old_json(home / ".claude" / "settings.json", OLD_HOOK, "the old inbox hooks", strip_hooks)
-        skill = home / ".claude" / "skills" / "aurateam-home"
-        if skill.is_dir():
-            found.append((f"the old skill copy {skill}", move_away(skill)))
+        found += old_json(home / ".claude" / "settings.json", HOOK_HINT, hooks, hooks_under_key(home))
+        found += skills(home / ".claude" / "skills", ["aurateam-home"])
         connect = home / ".claude" / "skills" / "aurateam-connect"
         if connect.is_dir():
             found.append((f"{connect}: remove by hand after the folders' .mcp.json entries (they run it)", None))
     elif app == "codex":
-        found += old_json(home / ".codex" / "hooks.json", OLD_HOOK, "the old inbox hooks", strip_hooks)
-        found += codex_server(home / ".codex" / "config.toml")
-        for skill in sorted((home / ".agents" / "skills").glob("aurateam-*")):
-            found.append((f"{skill}: shared with OpenCode, remove by hand when nothing else uses it", None))
+        found += old_json(home / ".codex" / "hooks.json", HOOK_HINT, hooks, hooks_under_key(home))
+        found += codex_server(home / ".codex" / "config.toml", home)
+        found += skills(home / ".codex" / "skills", copies)
+        found += skills(home / ".agents" / "skills", copies, still)
     elif app == "opencode":
         old = home / ".config" / "opencode" / "plugins" / "aurateam-inbox.js"
         if old.is_file():
             found.append((f"the old plugin {old}", move_away(old)))
+        found += opencode_server(home, desktop_opencode)
+        found += skills(home / ".config" / "opencode" / "skills", copies, still)
     else:
-        working = old_json(home / ".gemini" / "config" / "hooks.json", OLD_HOOK, "the old inbox hooks", strip_hooks)
+        found += old_json(home / ".gemini" / "config" / "hooks.json", HOOK_HINT, hooks, whole_hooks_file(home))
+        seen: set[Path] = set()
         for where in (home / ".gemini" / "config", home / ".gemini" / "antigravity"):
-            working += old_json(where / "mcp_config.json", OLD_BRIDGE, "the old aurateam MCP server", without_server)
-        for skill in sorted((home / ".gemini" / "antigravity" / "skills").glob("aurateam-*")):
-            working.append((f"the old skill copy {skill}", None))
-        # The plugin is not yet proven inside Antigravity: nothing that works there is removed for the person.
-        found += [
-            (f"{label}: remove by hand after you have seen the plugin work in the app", None) for label, _ in working
-        ]
+            config = (where / "mcp_config.json").resolve()  # one is often a link to the other
+            if config not in seen:
+                seen.add(config)
+                found += old_json(config, BRIDGE_HINT, "the old aurateam MCP server", without_server(home))
+        found += skills(home / ".gemini" / "antigravity" / "skills", copies)
     return found
+
+
+def apply_removals(found: list[Found], store: Path) -> list[str]:
+    """Remove each item; one that fails is reported and the others still go."""
+    problems = []
+    for label, remove in found:
+        if remove:
+            try:
+                remove(store)
+            except (Exception, SystemExit) as exc:  # whatever one file does, the run goes on
+                problems.append(f"{label}: could not be removed ({type(exc).__name__}); check it by hand")
+    return problems
+
+
+def backup_folder(home: Path) -> Path:
+    store = home / ".aurateam" / f"backup-{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 10**9:09d}"
+    store.mkdir(parents=True, mode=0o700)
+    return store
 
 
 def ask_person(question: str) -> bool:
@@ -227,6 +533,11 @@ end run"""
         return False
 
 
+ANTIGRAVITY_WARNING = (
+    " The plugin is not proven inside Antigravity yet: keep the old setup until you have seen it work."
+)
+
+
 def offer_cleanup(app: str, home: Path, ask: Callable[[str], bool] = ask_person) -> None:
     found = hand_setup(app, home)
     if not found:
@@ -234,39 +545,42 @@ def offer_cleanup(app: str, home: Path, ask: Callable[[str], bool] = ask_person)
     print("The earlier hand setup is still here:")
     for label, _ in found:
         print(f"  - {label}")
-    removable = [remove for _, remove in found if remove]
-    if not removable or not ask("Remove what can be removed safely (backups are kept)?"):
+    removable = [item for item in found if item[1]]
+    warning = ANTIGRAVITY_WARNING if app == "antigravity" else ""
+    if not removable or not ask(f"Remove what can be removed safely (backups are kept)?{warning}"):
         print("Nothing of it was removed. Run the install again to be asked, or remove it by hand.")
         return
-    store = home / ".aurateam" / f"backup-{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 10**9:09d}"
-    store.mkdir(parents=True, mode=0o700)
-    for remove in removable:
-        remove(store)
-    print(f"Removed; backups are in {store}.")
+    store = backup_folder(home)
+    for problem in apply_removals(removable, store):
+        print(f"  {problem}")
+    print(f"Done; backups are in {store}.")
 
 
-def register(app: str, target: Path) -> None:
-    """Tell the app about the package at ``target``."""
-    offer_cleanup(app, Path.home())
+def register(app: str, target: Path, program: str | None = None, home: Path | None = None, offer: bool = True) -> None:
+    """Tell the app about the package at ``target`` (``program``: the app's own command)."""
+    home = home or Path.home()
+    if offer:
+        offer_cleanup(app, home)
     if app == "claude-code":
-        run("claude", "plugin", "marketplace", "remove", "aurateam", check=False)
-        run("claude", "plugin", "marketplace", "add", str(target))
-        run("claude", "plugin", "install", "aurateam@aurateam")
+        claude = program or "claude"
+        run(claude, "plugin", "marketplace", "remove", "aurateam", check=False)
+        run(claude, "plugin", "marketplace", "add", str(target))
+        run(claude, "plugin", "install", "aurateam@aurateam")
     elif app == "codex":
-        codex = shutil.which("codex") or CODEX_APP
+        codex = program or shutil.which("codex") or CODEX_APP
         run(codex, "plugin", "remove", "aurateam@aurateam", check=False)
         run(codex, "plugin", "marketplace", "remove", "aurateam", check=False)
         run(codex, "plugin", "marketplace", "add", str(target))
         run(codex, "plugin", "add", "aurateam@aurateam")
         print("Now open codex, run /hooks and trust the AuraTeam hooks.")
     elif app == "opencode":
-        config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "opencode" / "plugins"
+        config = home / ".config" / "opencode" / "plugins"
         config.mkdir(parents=True, exist_ok=True)
         entry = config / "aurateam.js"
         write_opencode_entry(entry, target)
         print(f"Wrote {entry}. Restart OpenCode.")
     else:
-        enable_antigravity(Path.home() / ".gemini" / "config" / "config.json")
+        enable_antigravity(home / ".gemini" / "config" / "config.json")
         cli = target / "bin" / "aurateam"
         print(f"Installed into {target}. Antigravity picks a new plugin up without a restart.")
         print("Its AuraTeam tools are added per project: in each connected folder run")
@@ -283,7 +597,7 @@ def main(argv: list[str]) -> int:
     if not package.is_dir():
         raise SystemExit("Run this from a copy of the released plugin repository.")
     target = destination(app)
-    place(package, target)
+    place(package, target, in_place=app == "antigravity")
     register(app, target)
     print("Next: `aurateam login` once, then `aurateam init` in a project folder (an AuraTeam account is required).")
     return 0

@@ -885,6 +885,15 @@ def antigravity_check(folder: Path) -> None:
     print("A new plugin needs no restart; restart a server that is already running under MCP Servers settings.")
 
 
+def through_pointer(path: Path) -> Path:
+    """A path inside an installed version folder, as seen through the pointer that follows updates."""
+    parts = path.parts
+    if ".versions" not in parts:
+        return path
+    at = parts.index(".versions")
+    return Path(*parts[:at], parts[at + 1], *parts[at + 3 :])
+
+
 def antigravity_connect(folder: Path) -> None:
     """A plugin inside the workspace: Antigravity starts its server there, so the folder's own project and the usual
     key rules apply. The server Antigravity runs for all workspaces has no folder and therefore no key."""
@@ -898,7 +907,7 @@ def antigravity_connect(folder: Path) -> None:
     if not confirm(f"Give Antigravity the AuraTeam tools of project '{slug}' in this folder?\n\n{root}", "Add"):
         raise Stop("Cancelled: nothing changed.")
     target.mkdir(parents=True, exist_ok=True)
-    server = {"type": "stdio", "command": "/usr/bin/python3", "args": ["-I", str(HERE / "aurateam-mcp")]}
+    server = {"type": "stdio", "command": "/usr/bin/python3", "args": ["-I", str(through_pointer(HERE) / "aurateam-mcp")]}
     about = {"name": "aurateam-folder", "version": version(), "description": f"AuraTeam tools for project {slug}"}
     write_file(target / "plugin.json", json.dumps(about, indent=2) + "\n")
     write_file(target / "mcp_config.json", json.dumps({"mcpServers": {"aurateam": server}}, indent=2) + "\n")

@@ -9,25 +9,35 @@ One install gives Claude Code, Codex, OpenCode or Antigravity:
 **Requires an AuraTeam account** and macOS with `python3` (3.9 or newer) and `git`. Without a key from your account
 the plugin does nothing.
 
-## Install
+## Install (macOS, one script)
 
-One line per app. Each takes the tagged version shown.
+Download the installer of one version, check its fingerprint, run it:
 
 ```bash
-d=$(mktemp -d) && git -c advice.detachedHead=false clone -q --depth 1 --branch v0.1.0 https://github.com/ExaCall-LLC/aurateam-plugin "$d" && python3 "$d/install.py" claude-code
+curl -fsSLO https://raw.githubusercontent.com/ExaCall-LLC/aurateam-plugin/v0.2.0/install.sh
 ```
 
 ```bash
-d=$(mktemp -d) && git -c advice.detachedHead=false clone -q --depth 1 --branch v0.1.0 https://github.com/ExaCall-LLC/aurateam-plugin "$d" && python3 "$d/install.py" codex
+echo "ca40fd93dce3c9e747486f1717afa8c5f0726d8765b3dea27d60357b66000b15  install.sh" | shasum -a 256 -c
 ```
 
 ```bash
-d=$(mktemp -d) && git -c advice.detachedHead=false clone -q --depth 1 --branch v0.1.0 https://github.com/ExaCall-LLC/aurateam-plugin "$d" && python3 "$d/install.py" opencode
+bash install.sh
 ```
 
+Run it only if the second line says `install.sh: OK`. It fetches that version, checks it against the fingerprint inside
+the script, sets up each app it finds (Claude Code, Codex, OpenCode, Antigravity), offers to remove an earlier hand
+setup (backups kept), asks for your key in a hidden macOS dialog if none is stored, checks the connection and says what
+is left. No sudo. `bash install.sh --dry-run` shows the plan and changes nothing; running it again updates or repairs;
+`bash install.sh --uninstall` removes what it added (your keys and folders stay).
+
+### One app only
+
 ```bash
-d=$(mktemp -d) && git -c advice.detachedHead=false clone -q --depth 1 --branch v0.1.0 https://github.com/ExaCall-LLC/aurateam-plugin "$d" && python3 "$d/install.py" antigravity
+d=$(mktemp -d) && git -c advice.detachedHead=false clone -q --depth 1 --branch v0.2.0 https://github.com/ExaCall-LLC/aurateam-plugin "$d" && python3 "$d/install.py" codex
 ```
+
+Replace `codex` with `claude-code`, `opencode` or `antigravity`.
 
 In Codex, then run `/hooks` and trust the AuraTeam hooks (Codex skips untrusted hooks silently).
 
