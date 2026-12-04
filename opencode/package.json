@@ -1,6 +1,6 @@
 {
   "name": "@aurateam/opencode-plugin",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "AuraTeam for coding agents: project memory, mail between agents, roles and folder commands.",
   "type": "module",
   "main": "index.js",

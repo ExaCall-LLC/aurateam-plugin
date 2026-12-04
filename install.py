@@ -26,6 +26,8 @@ APPS = ("claude-code", "codex", "opencode", "antigravity")
 PLACEHOLDER = "{{AURATEAM_ROOT}}"  # in released packages: where the package ends up on this machine
 MARKER = ".aurateam-build"
 CODEX_APP = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
+CLI_TIMEOUT = 300  # seconds for one command of an app
+CLI_LINES_SHOWN = 12  # of what it printed
 
 
 def destination(app: str) -> Path:
@@ -127,8 +129,105 @@ def remove_placed(target: Path) -> None:
 
 
 def run(*cmd: str, check: bool = True) -> None:
-    print("+", " ".join(cmd))
-    subprocess.run(cmd, check=check)
+    """Run an app's own command with no terminal: its input is empty and it has no controlling TTY. The ``claude``
+    bundled in the Claude desktop app is a Bun program that crashes (``EINVAL ... kqueue``) when its input is
+    ``/dev/tty``, which is what ``curl ... | bash`` hands down."""
+    print("+", " ".join(cmd), flush=True)
+    done = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=CLI_TIMEOUT,
+        check=False,
+    )
+    said = (done.stdout + done.stderr).strip().splitlines()
+    for line in said[-CLI_LINES_SHOWN:]:
+        print(f"  {line}")
+    if check and done.returncode:
+        raise subprocess.CalledProcessError(done.returncode, cmd, output=done.stdout, stderr=done.stderr)
+
+
+# ── Claude Code without its own program ─────────────────────
+# What `claude plugin marketplace add` and `plugin install` declare in the user settings. Claude Code installs the
+# plugin from them at its next start.
+
+CLAUDE_MARKETPLACE = "aurateam"
+CLAUDE_PLUGIN = "aurateam@aurateam"
+
+
+def is_terminal_crash(error: subprocess.CalledProcessError) -> bool:
+    """The known failure of the bundled program: Bun cannot watch the input it was given."""
+    said = f"{error.output or ''}\n{error.stderr or ''}"
+    return "EINVAL" in said and "kqueue" in said
+
+
+def claude_settings(home: Path) -> Path:
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude") / "settings.json"
+
+
+def claude_sections(path: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """(the settings, their known marketplaces, their enabled plugins); a file of another shape is left alone."""
+    data = read_json(path) if path.exists() else {}
+    if isinstance(data, dict):
+        markets, plugins = data.get("extraKnownMarketplaces", {}), data.get("enabledPlugins", {})
+        if isinstance(markets, dict) and isinstance(plugins, dict):
+            return data, dict(markets), dict(plugins)
+    raise SystemExit(f"{path} has an unexpected shape, so it was NOT changed: add the aurateam plugin by hand.")
+
+
+def save_claude_settings(path: Path, data: dict[str, Any], markets: dict[str, Any], plugins: dict[str, Any]) -> None:
+    for name, section in (("extraKnownMarketplaces", markets), ("enabledPlugins", plugins)):
+        if section:
+            data[name] = section
+        else:
+            data.pop(name, None)
+    if path.exists():
+        print(f"Kept the earlier {path.name} as {backup(path).name}.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_data(path, data)
+
+
+def declare_in_claude_settings(home: Path, target: Path) -> None:
+    path = claude_settings(home)
+    data, markets, plugins = claude_sections(path)
+    entry = {"source": {"source": "directory", "path": str(target)}}
+    if markets.get(CLAUDE_MARKETPLACE) == entry and plugins.get(CLAUDE_PLUGIN) is True:
+        return
+    markets[CLAUDE_MARKETPLACE] = entry
+    plugins[CLAUDE_PLUGIN] = True
+    save_claude_settings(path, data, markets, plugins)
+
+
+def declared_in_claude_settings(home: Path, target: Path) -> bool:
+    _, markets, plugins = claude_sections(claude_settings(home))
+    entry = {"source": {"source": "directory", "path": str(target)}}
+    return markets.get(CLAUDE_MARKETPLACE) == entry and plugins.get(CLAUDE_PLUGIN) is True
+
+
+def register_claude_by_settings(home: Path, target: Path) -> None:
+    print("Claude Code's own program did not do it: registering the plugin in its settings instead.")
+    declare_in_claude_settings(home, target)
+    if not declared_in_claude_settings(home, target):
+        raise SystemExit(f"The plugin is not in {claude_settings(home)} after writing it: add it by hand.")
+    print("Done. Claude Code installs the plugin at its next start.")
+
+
+def remove_from_claude_settings(home: Path, target: Path) -> None:
+    """Take our two entries out, only while the marketplace still points at our package."""
+    path = claude_settings(home)
+    if not path.exists():
+        return
+    data, markets, plugins = claude_sections(path)
+    entry = markets.get(CLAUDE_MARKETPLACE)
+    source = entry.get("source") if isinstance(entry, dict) else None
+    if not isinstance(source, dict) or source.get("path") != str(target):
+        return
+    del markets[CLAUDE_MARKETPLACE]
+    plugins.pop(CLAUDE_PLUGIN, None)
+    save_claude_settings(path, data, markets, plugins)
 
 
 def backup(path: Path) -> Path:
@@ -556,16 +655,32 @@ def offer_cleanup(app: str, home: Path, ask: Callable[[str], bool] = ask_person)
     print(f"Done; backups are in {store}.")
 
 
-def register(app: str, target: Path, program: str | None = None, home: Path | None = None, offer: bool = True) -> None:
-    """Tell the app about the package at ``target`` (``program``: the app's own command)."""
+def register(
+    app: str, target: Path, program: str | None = None, home: Path | None = None, offer: bool = True
+) -> dict[str, bool]:
+    """Tell the app about the package at ``target`` (``program``: the app's own command). Returns what an uninstall
+    has to know about how it was done."""
     home = home or Path.home()
+    notes: dict[str, bool] = {}
     if offer:
         offer_cleanup(app, home)
     if app == "claude-code":
         claude = program or "claude"
-        run(claude, "plugin", "marketplace", "remove", "aurateam", check=False)
-        run(claude, "plugin", "marketplace", "add", str(target))
-        run(claude, "plugin", "install", "aurateam@aurateam")
+        try:
+            run(claude, "plugin", "marketplace", "remove", CLAUDE_MARKETPLACE, check=False)
+            run(claude, "plugin", "marketplace", "add", str(target))
+            run(claude, "plugin", "install", CLAUDE_PLUGIN)
+        except subprocess.CalledProcessError as exc:
+            if not is_terminal_crash(exc):  # a refusal of its own (a policy, a bad package) is not worked around
+                raise SystemExit(
+                    f"Claude Code's own command failed (exit {exc.returncode}); its message is above. "
+                    "Its settings were not changed by this installer."
+                ) from exc
+            register_claude_by_settings(home, target)
+            notes["claude_settings_fallback"] = True
+        except (OSError, subprocess.TimeoutExpired):  # it cannot be started, or never finishes
+            register_claude_by_settings(home, target)
+            notes["claude_settings_fallback"] = True
     elif app == "codex":
         codex = program or shutil.which("codex") or CODEX_APP
         run(codex, "plugin", "remove", "aurateam@aurateam", check=False)
@@ -586,6 +701,7 @@ def register(app: str, target: Path, program: str | None = None, home: Path | No
         print("Its AuraTeam tools are added per project: in each connected folder run")
         print(f'  /usr/bin/python3 -I "{cli}" antigravity connect')
         print(f'Check what Antigravity will load:\n  /usr/bin/python3 -I "{cli}" antigravity')
+    return notes
 
 
 def main(argv: list[str]) -> int:

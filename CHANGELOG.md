@@ -1,6 +1,15 @@
 # Changelog
 
 
+## 0.3.0
+
+- `aurateam login` signs you in in the browser: type the code from your terminal in AuraTeam Studio, approve, and
+  your own key goes straight into the macOS Keychain. One key per computer. Nothing to create or paste. It expires and can be revoked in Studio. The installer
+  signs in the same way. Pasting a Studio key stays available as `aurateam login --paste`.
+- Installer: fixed the failure with the Claude program inside the Claude desktop app ("EINVAL: invalid argument,
+  kqueue"). The apps' commands now run without a terminal, and if Claude Code's command cannot run or still hits that
+  failure, the plugin is registered in Claude Code's settings (a backup is kept; `--uninstall` removes it).
+
 ## 0.2.1
 
 - Installer: fixed "VERSION: unbound variable" on macOS (bash 3.2 read the "…" after `$VERSION` as part of the name in a UTF-8 locale).

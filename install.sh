@@ -1,5 +1,5 @@
 #!/bin/bash
-# AuraTeam plugin for coding apps: the macOS installer for version 0.2.1.
+# AuraTeam plugin for coding apps: the macOS installer for version 0.3.0.
 #
 #   bash install.sh              set up every supported app found on this Mac (run again to update or repair)
 #   bash install.sh --dry-run    show what it would do; changes nothing
@@ -9,8 +9,8 @@
 # so the SHA-256 of this one file (published in the README) pins everything. Needs macOS, no sudo.
 set -euo pipefail
 
-VERSION="0.2.1"
-RELEASE_SHA256="0dc2db6880d60fadb3ff55bcae164e95f96f578bf5a28d1479171a5581c15a40"
+VERSION="0.3.0"
+RELEASE_SHA256="ee2e0ef39942171a93269fd8ff132032d575512ee88f829d31a978ae586e8bc7"
 REPOSITORY="https://github.com/ExaCall-LLC/aurateam-plugin"
 PYTHON=/usr/bin/python3
 

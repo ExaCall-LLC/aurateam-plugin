@@ -219,8 +219,11 @@ def has_key(bins: Path) -> bool:
 
 
 def login(bins: Path) -> bool:
-    """The key is typed into a hidden macOS dialog by the plugin's own command: never here, never in shell history."""
-    return subprocess.run([PYTHON, "-I", str(bins / "aurateam"), "login"], check=False).returncode == 0
+    """The plugin's own command: it opens the browser, the person approves, and the key goes into the Keychain.
+    Nothing is typed or shown here."""
+    sys.stdout.flush()
+    command = [PYTHON, "-I", str(bins / "aurateam"), "login"]
+    return subprocess.run(command, stdin=subprocess.DEVNULL, check=False).returncode == 0
 
 
 def whoami(bins: Path) -> str:
@@ -298,7 +301,10 @@ def install(mac: Mac, ask: Callable[[str], bool]) -> int:
             installer.place(HERE / app, target, in_place=app == "antigravity")
             state[app] = {**record, "target": str(target)}
             save_state(mac, state)  # before registering: a half-done app can still be uninstalled
-            installer.register(app, target, program=apps[app][0], home=mac.home, offer=False)
+            notes = installer.register(app, target, program=apps[app][0], home=mac.home, offer=False)
+            if notes:
+                state[app].update(notes)
+                save_state(mac, state)
             done.append(app)
         except SystemExit as exc:
             failed.append(f"{NAMES[app]}: {exc}")
@@ -315,7 +321,7 @@ def install(mac: Mac, ask: Callable[[str], bool]) -> int:
         bins = bin_dir(done[0], destination(mac, done[0]))
         try:
             if not has_key(bins):
-                print("\nLogging in: paste your AuraTeam key into the dialog (create one in AuraTeam Studio).")
+                print("\nLogging in: your browser opens; sign in to AuraTeam and approve this Mac.", flush=True)
                 login(bins)
             connection = whoami(bins)
         except (Exception, SystemExit) as exc:
@@ -351,7 +357,7 @@ def report(mac: Mac, done: list[str], failed: list[str], left: list[str], connec
     for label in left:
         print(f"  - Earlier setup still there: {label}")
     if connection == "no key yet":
-        print("  - Log in: run this installer again, or `aurateam login`.")
+        print("  - Log in: run this installer again, or `aurateam login` (with a Studio key: `login --paste`).")
 
 
 def uninstall(mac: Mac, dry_run: bool) -> int:
@@ -374,8 +380,14 @@ def uninstall(mac: Mac, dry_run: bool) -> int:
                 if not program:
                     raise SystemExit("its program is not found, so it cannot be unregistered")
                 verb = "uninstall" if app == "claude-code" else "remove"
-                installer.run(program, "plugin", verb, "aurateam@aurateam", check=False)
-                installer.run(program, "plugin", "marketplace", "remove", "aurateam", check=False)
+                try:
+                    installer.run(program, "plugin", verb, "aurateam@aurateam", check=False)
+                    installer.run(program, "plugin", "marketplace", "remove", "aurateam", check=False)
+                except (OSError, subprocess.SubprocessError):
+                    if not record.get("claude_settings_fallback"):
+                        raise
+                if record.get("claude_settings_fallback"):
+                    installer.remove_from_claude_settings(mac.home, target)
             elif app == "opencode":
                 entry = opencode_entry(mac)
                 if entry.is_file() and entry.read_text() == installer.opencode_entry_text(target):

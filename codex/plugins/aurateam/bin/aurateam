@@ -1,7 +1,8 @@
 #!/usr/bin/python3 -I
 """`aurateam`: the commands of the AuraTeam plugin for coding apps, the same in every app.
 
-  aurateam login                      store your AuraTeam key (made in Studio) in the macOS Keychain
+  aurateam login                      sign in in your browser: your own key goes straight into the macOS Keychain
+  aurateam login --paste              the fallback: paste a key made in Studio into a hidden box
   aurateam init [--create S | --link S] [--name N] [--role R] [--no-import]
                                       connect this folder to a project (no option: show the projects to pick from)
   aurateam project [SLUG]             show or change this folder's project
@@ -14,8 +15,8 @@
 Project discovery, trusted folders, key choice and the HTTP client come from the inbox hook that ships beside this
 file, so the commands, the hooks and the MCP bridge always agree. Standard library only.
 
-Rules: a key is typed into a hidden dialog (or a hidden terminal prompt), never passed as an argument, written to a
-file or printed. Anything that widens what a folder may do (trust, connect, change project or role) is confirmed by the
+Rules: a key arrives from the browser sign-in (or is typed into a hidden box), and is never passed as an argument,
+written to a file or printed. Anything that widens what a folder may do (trust, connect, change project or role) is confirmed by the
 PERSON in a system dialog (off macOS: at their own terminal); there is no flag that skips it and the input of an agent's terminal
 is never read.
 """
@@ -33,6 +34,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -171,12 +173,13 @@ def ask_secret(message: str) -> str | None:
 # ── API ─────────────────────────────────────────────────────
 
 
-def api(key: str, method: str, path: str, body: Any = None, token: str | None = None) -> tuple[int, Any]:
+def api(key: str | None, method: str, path: str, body: Any = None, token: str | None = None) -> tuple[int, Any]:
     if not hook.api_allowed():
         raise Stop("Developer setting AURATEAM_API_URL: only a server on this machine is allowed.")
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(hook.api_base() + path, data=data, method=method)
-    request.add_header("Authorization", f"Bearer {key}")
+    if key:  # only the two calls that start and finish a browser sign-in have none
+        request.add_header("Authorization", f"Bearer {key}")
     request.add_header("Accept", "application/json")
     request.add_header("User-Agent", f"aurateam-plugin/{version()}")
     if data is not None:
@@ -432,6 +435,13 @@ def store_key(item: str, key: str) -> None:
 def cmd_login(args: argparse.Namespace) -> None:
     if sys.platform != "darwin":
         raise Stop("`login` stores the key in the macOS Keychain: this plugin needs macOS.")
+    if args.paste:
+        paste_login()
+    else:
+        browser_login()
+
+
+def paste_login() -> None:
     key = ask_secret("Paste your AuraTeam API key (Studio → API keys; it is shown there once)")
     if not key:
         raise Stop("Cancelled: nothing stored.")
@@ -442,7 +452,91 @@ def cmd_login(args: argparse.Namespace) -> None:
         raise Stop(f"The key was not accepted, nothing stored. {error_text(status, payload)}")
     store_key(hook.USER_ITEM, key)
     print(f"Logged in: the key works and is in the Keychain item {hook.USER_ITEM}.")
-    print("It is used in trusted folders. Next: `aurateam init` in a project folder, then start a new session.")
+    print(LOGGED_IN_NEXT)
+
+
+LOGGED_IN_NEXT = "It is used in trusted folders. Next: `aurateam init` in a project folder, then start a new session."
+PASTE_HINT = "You can also paste a key made in Studio: `aurateam login --paste`."
+OPEN = "/usr/bin/open"
+
+
+def error_code(payload: Any) -> str:
+    error = payload.get("error") if isinstance(payload, dict) else None
+    return str(error.get("code", "")) if isinstance(error, dict) else ""
+
+
+def may_open(url: str) -> bool:
+    """Only a web page is ever opened: HTTPS, or (developers) a server on this machine."""
+    parts = urllib.parse.urlsplit(url)
+    local = hook.developer() and parts.hostname in ("localhost", "127.0.0.1", "::1")
+    printable = url.isascii() and url.isprintable() and " " not in url
+    return printable and bool(parts.hostname) and (parts.scheme == "https" or (parts.scheme == "http" and local))
+
+
+def open_browser(url: str) -> bool:
+    try:
+        done = subprocess.run(
+            [OPEN, url], capture_output=True, timeout=30, check=False, env=hook.keychain_environment()
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def start_sign_in() -> dict[str, Any]:
+    body = {"host_name": os.uname().nodename.split(".")[0][:64] or "Mac", "client": f"aurateam-plugin/{version()}"}
+    status, payload = api(None, "POST", "/v1/auth/device/code", body)
+    if status != 201:
+        raise Stop(f"The browser sign-in could not start. {error_text(status, payload)}\n{PASTE_HINT}")
+    data = payload.get("data") if isinstance(payload, dict) else None
+    needed = ("device_code", "user_code", "verification_uri", "expires_in", "interval")
+    if not isinstance(data, dict) or not all(data.get(name) for name in needed):
+        raise Stop(f"AuraTeam's answer was not understood. {PASTE_HINT}")
+    if not may_open(str(data["verification_uri"])):
+        raise Stop(f"AuraTeam named a sign-in page that will not be opened. {PASTE_HINT}")
+    return data
+
+
+def wait_for_key(started: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Ask until the person has approved in the browser. A short outage is waited out."""
+    pause = max(1, min(int(started["interval"]), 30))
+    deadline = time.monotonic() + max(1, min(int(started["expires_in"]), 1800))
+    while time.monotonic() < deadline:
+        time.sleep(pause)
+        status, payload = api(None, "POST", "/v1/auth/device/token", {"device_code": started["device_code"]})
+        if status == 201:
+            data = payload.get("data") if isinstance(payload, dict) else None
+            if isinstance(data, dict) and isinstance(data.get("key"), str) and KEY_RE.match(data["key"]):
+                return data["key"], data.get("api_key") or {}
+            raise Stop("AuraTeam's answer held no usable key: run `aurateam login` again.")
+        code = error_code(payload)
+        if code == "AUTHORIZATION_PENDING" or status == 0 or status >= 500:
+            continue
+        if status == 429:
+            pause = min(pause + 5, 30)
+            continue
+        if code == "ACCESS_DENIED":
+            raise Stop("The sign-in was refused in the browser: nothing stored.")
+        raise Stop(f"Nothing stored. {error_text(status, payload)}")
+    raise Stop("Nobody approved in time: nothing stored. Run `aurateam login` again.")
+
+
+def browser_login() -> None:
+    started = start_sign_in()
+    url = str(started["verification_uri"])
+    opened = open_browser(url)
+    print("Sign in to AuraTeam in your browser and approve this computer.")
+    print(f"  Type this code on the page: {started['user_code']}")
+    print("  Never type a code someone sent you.")
+    print(f"  {'Opened' if opened else 'Open this page'}: {url}")
+    print("Waiting for your approval…", flush=True)
+    key, made = wait_for_key(started)
+    store_key(hook.USER_ITEM, key)
+    named = " ".join(str(made.get("name") or "your own key").split())[:200]
+    until = str(made.get("expires_at") or "")[:10]
+    print(f"Logged in: '{named}' is in the Keychain item {hook.USER_ITEM}.")
+    print(f"Revoke it any time in Studio (Connected computers){f'; it lasts until {until}' if until else ''}.")
+    print(LOGGED_IN_NEXT)
 
 
 # ── init and project ────────────────────────────────────────
@@ -608,7 +702,7 @@ def cmd_init(args: argparse.Namespace) -> None:
     if importing:
         plan.append(f"• copy CLAUDE.md and {memories} local memories into the project (nothing there is overwritten)")
     if sys.platform == "darwin" and not hook.keychain(f"aurateam-{slug}-project-key", hook.account()):
-        plan.append(f"• make a key for this project only (role member; {', '.join(PROJECT_KEY_SCOPES)})")
+        plan.append(f"• make a key for this project only, if yours may (role member; {', '.join(PROJECT_KEY_SCOPES)})")
     if args.role:
         plan.append(f"• use the role '{args.role}' here (created if the project has none by that name)")
     if folder_claims(folder):
@@ -930,7 +1024,9 @@ def parser() -> argparse.ArgumentParser:
     shared.add_argument("--dir", help="the project folder (default: the current one)")
     shared.add_argument("--session", help="this session's AuraTeam id (ps_…), when the app does not name it")
     sub = top.add_subparsers(dest="command", required=True)
-    sub.add_parser("login", parents=[shared]).set_defaults(run=cmd_login)
+    login = sub.add_parser("login", parents=[shared])
+    login.add_argument("--paste", action="store_true", help="paste a key made in Studio instead of the browser sign-in")
+    login.set_defaults(run=cmd_login)
     init = sub.add_parser("init", parents=[shared])
     target = init.add_mutually_exclusive_group()
     target.add_argument("--create", metavar="SLUG")

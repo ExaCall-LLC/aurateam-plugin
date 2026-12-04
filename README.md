@@ -14,11 +14,11 @@ the plugin does nothing.
 Download the installer of one version, check its fingerprint, run it:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/ExaCall-LLC/aurateam-plugin/v0.2.1/install.sh
+curl -fsSLO https://raw.githubusercontent.com/ExaCall-LLC/aurateam-plugin/v0.3.0/install.sh
 ```
 
 ```bash
-echo "781b5209e845a2541a07b4a5d42d0347b66d55996e66ec2838a378aa86dc3fcd  install.sh" | shasum -a 256 -c
+echo "0412e80a81d60e4c613a98f27e03c6af19d2775ddd7c31df269384f831b7803d  install.sh" | shasum -a 256 -c
 ```
 
 ```bash
@@ -27,22 +27,23 @@ bash install.sh
 
 Run it only if the second line says `install.sh: OK`. It fetches that version, checks it against the fingerprint inside
 the script, sets up each app it finds (Claude Code, Codex, OpenCode, Antigravity), offers to remove an earlier hand
-setup (backups kept), asks for your key in a hidden macOS dialog if none is stored, checks the connection and says what
+setup (backups kept), signs you in in your browser if no key is stored, checks the connection and says what
 is left. No sudo. `bash install.sh --dry-run` shows the plan and changes nothing; running it again updates or repairs;
 `bash install.sh --uninstall` removes what it added (your keys and folders stay).
 
 ### One app only
 
 ```bash
-d=$(mktemp -d) && git -c advice.detachedHead=false clone -q --depth 1 --branch v0.2.1 https://github.com/ExaCall-LLC/aurateam-plugin "$d" && python3 "$d/install.py" codex
+d=$(mktemp -d) && git -c advice.detachedHead=false clone -q --depth 1 --branch v0.3.0 https://github.com/ExaCall-LLC/aurateam-plugin "$d" && python3 "$d/install.py" codex
 ```
 
 Replace `codex` with `claude-code`, `opencode` or `antigravity`.
 
 In Codex, then run `/hooks` and trust the AuraTeam hooks (Codex skips untrusted hooks silently).
 
-Then, once: `aurateam login` (create a key in [AuraTeam Studio](https://studio.aurateam.ai); you paste it into a hidden
-box, never into the chat). In each project folder: `aurateam init`. In Claude Code and OpenCode type
+Then, once: `aurateam login`. Your browser opens: sign in to [AuraTeam Studio](https://studio.aurateam.ai), type the
+code your terminal shows and approve. Your own key goes into the macOS Keychain; it expires and can be revoked in Studio. (Pasting a key
+made in Studio: `aurateam login --paste`.) In each project folder: `aurateam init`. In Claude Code and OpenCode type
 `/aurateam <command>`; in every app plain words such as "aurateam status" work.
 
 ## Antigravity: tools per project
