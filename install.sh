@@ -1,5 +1,5 @@
 #!/bin/bash
-# AuraTeam plugin for coding apps: the macOS installer for version 0.2.0.
+# AuraTeam plugin for coding apps: the macOS installer for version 0.2.1.
 #
 #   bash install.sh              set up every supported app found on this Mac (run again to update or repair)
 #   bash install.sh --dry-run    show what it would do; changes nothing
@@ -9,8 +9,8 @@
 # so the SHA-256 of this one file (published in the README) pins everything. Needs macOS, no sudo.
 set -euo pipefail
 
-VERSION="0.2.0"
-RELEASE_SHA256="012c993410414614121bb051cba8e100e4c5ae31e90371e4b8168fa216cecb36"
+VERSION="0.2.1"
+RELEASE_SHA256="0dc2db6880d60fadb3ff55bcae164e95f96f578bf5a28d1479171a5581c15a40"
 REPOSITORY="https://github.com/ExaCall-LLC/aurateam-plugin"
 PYTHON=/usr/bin/python3
 
@@ -29,7 +29,7 @@ if [ -f "$here/macos.py" ] && [ -f "$here/install.py" ] && [ -f "$here/VERSION" 
   release="$here" # run from a copy of the release
 else
   work=$(mktemp -d)
-  echo "Fetching AuraTeam plugin $VERSION…"
+  echo "Fetching AuraTeam plugin ${VERSION}…"
   /usr/bin/curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 300 -o "$work/release.tar.gz" \
     "$REPOSITORY/archive/refs/tags/v$VERSION.tar.gz" || fail "could not download version $VERSION."
   mkdir "$work/release"

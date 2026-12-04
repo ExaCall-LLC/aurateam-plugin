@@ -1,5 +1,10 @@
 # Changelog
 
+
+## 0.2.1
+
+- Installer: fixed "VERSION: unbound variable" on macOS (bash 3.2 read the "…" after `$VERSION` as part of the name in a UTF-8 locale).
+
 ## 0.2.0
 
 - A one-command installer for macOS (`install.sh`): finds the supported apps, sets each up, offers to remove an earlier

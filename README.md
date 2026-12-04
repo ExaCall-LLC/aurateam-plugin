@@ -14,11 +14,11 @@ the plugin does nothing.
 Download the installer of one version, check its fingerprint, run it:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/ExaCall-LLC/aurateam-plugin/v0.2.0/install.sh
+curl -fsSLO https://raw.githubusercontent.com/ExaCall-LLC/aurateam-plugin/v0.2.1/install.sh
 ```
 
 ```bash
-echo "ca40fd93dce3c9e747486f1717afa8c5f0726d8765b3dea27d60357b66000b15  install.sh" | shasum -a 256 -c
+echo "781b5209e845a2541a07b4a5d42d0347b66d55996e66ec2838a378aa86dc3fcd  install.sh" | shasum -a 256 -c
 ```
 
 ```bash
@@ -34,7 +34,7 @@ is left. No sudo. `bash install.sh --dry-run` shows the plan and changes nothing
 ### One app only
 
 ```bash
-d=$(mktemp -d) && git -c advice.detachedHead=false clone -q --depth 1 --branch v0.2.0 https://github.com/ExaCall-LLC/aurateam-plugin "$d" && python3 "$d/install.py" codex
+d=$(mktemp -d) && git -c advice.detachedHead=false clone -q --depth 1 --branch v0.2.1 https://github.com/ExaCall-LLC/aurateam-plugin "$d" && python3 "$d/install.py" codex
 ```
 
 Replace `codex` with `claude-code`, `opencode` or `antigravity`.
