@@ -1,0 +1,966 @@
+#!/usr/bin/python3 -I
+"""`aurateam`: the commands of the AuraTeam plugin for coding apps, the same in every app.
+
+  aurateam login                      store your AuraTeam key (made in Studio) in the macOS Keychain
+  aurateam init [--create S | --link S] [--name N] [--role R] [--no-import]
+                                      connect this folder to a project (no option: show the projects to pick from)
+  aurateam project [SLUG]             show or change this folder's project
+  aurateam role [NAME | none]         list the project's roles, or take one for this session and folder
+  aurateam trust [add | remove | list]
+  aurateam status
+  aurateam antigravity [check | connect]
+                                      which MCP config Antigravity loads here; add the tools to this workspace
+
+Project discovery, trusted folders, key choice and the HTTP client come from the inbox hook that ships beside this
+file, so the commands, the hooks and the MCP bridge always agree. Standard library only.
+
+Rules: a key is typed into a hidden dialog (or a hidden terminal prompt), never passed as an argument, written to a
+file or printed. Anything that widens what a folder may do (trust, connect, change project or role) is confirmed by the
+PERSON in a system dialog (off macOS: at their own terminal); there is no flag that skips it and the input of an agent's terminal
+is never read.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import getpass
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+sys.dont_write_bytecode = True
+
+HERE = Path(__file__).resolve().parent
+
+
+def load_hooklib() -> Any:
+    """The inbox hook as a module: beside this file in a built package, in ``clients/hooks`` in the source tree."""
+    for path in (HERE / "aurateam-inbox-hook", HERE.parents[2] / "hooks" / "aurateam-inbox-hook"):
+        if path.is_file():
+            loader = importlib.machinery.SourceFileLoader("aurateam_inbox_hook", str(path))
+            spec = importlib.util.spec_from_loader(loader.name, loader)
+            assert spec is not None
+            module = importlib.util.module_from_spec(spec)
+            loader.exec_module(module)
+            return module
+    raise SystemExit("aurateam: the package is incomplete (aurateam-inbox-hook is missing)")
+
+
+hook = load_hooklib()
+
+OSASCRIPT = "/usr/bin/osascript"
+KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{16,512}$")
+ACCOUNT_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+HTTP_TIMEOUT = 30
+MEMORY_TYPES = ("user", "feedback", "project", "reference")
+# What a project key made by `init` may do: the project's own tools, pages and files, nothing of the organisation.
+PROJECT_KEY_SCOPES = ["projects:write", "artifacts:write", "mcp:platform", "mcp:projects", "mcp:artifacts"]
+
+
+class Stop(Exception):
+    """A command cannot go on; the message is for the person."""
+
+
+def version() -> str:
+    for path in (HERE.parent / "VERSION", HERE.parent.parent / "VERSION"):
+        if path.is_file():
+            return path.read_text().strip()
+    return "unknown"
+
+
+# ── Asking the person ───────────────────────────────────────
+
+CONFIRM_SCRIPT = """on run argv
+  display dialog (item 1 of argv) with title "AuraTeam" buttons {"Cancel", (item 2 of argv)} ¬
+    default button "Cancel" cancel button "Cancel" with icon caution giving up after 120
+  if gave up of result then error number -128
+end run"""
+
+SECRET_SCRIPT = """on run argv
+  display dialog (item 1 of argv) with title "AuraTeam" default answer "" with hidden answer ¬
+    buttons {"Cancel", "Save"} default button "Save" cancel button "Cancel" giving up after 180
+  if gave up of result then error number -128
+  return text returned of result
+end run"""
+
+
+def has_dialog() -> bool:
+    return sys.platform == "darwin" and os.path.exists(OSASCRIPT)
+
+
+class NoDialog(Exception):
+    """No dialog can be shown here (no desktop session)."""
+
+
+def dialog(script: str, *args: str) -> str | None:
+    """Run an AppleScript dialog; its texts travel as arguments, never inside the script. None: cancelled."""
+    done = subprocess.run(
+        [OSASCRIPT, "-e", script, *args],
+        capture_output=True,
+        text=True,
+        timeout=200,
+        check=False,
+        env=hook.keychain_environment(),
+    )
+    if done.returncode == 0:
+        return done.stdout.rstrip("\n")
+    if "-128" in done.stderr:
+        return None
+    raise NoDialog
+
+
+# Set by coding apps for the commands their agents run: such a terminal belongs to the agent, not to the person.
+AGENT_MARKERS = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SANDBOX", "OPENCODE", "ANTIGRAVITY_AGENT")
+OWN_TERMINAL = "This needs your own yes: run it where a system dialog can appear (a desktop session), or in your terminal."
+
+
+def has_terminal() -> bool:
+    """Off macOS only: a controlling TTY (``/dev/tty``, never stdin) outside a known agent. On macOS an agent's
+    terminal cannot be told from the person's, so only the system dialog counts."""
+    if sys.platform == "darwin" or any(os.environ.get(name) for name in AGENT_MARKERS):
+        return False
+    try:
+        os.close(os.open("/dev/tty", os.O_RDWR))
+    except OSError:
+        return False
+    return True
+
+
+def terminal_line(prompt: str) -> str:
+    with open("/dev/tty", "w") as out:
+        out.write(prompt)
+    with open("/dev/tty") as answer:
+        return answer.readline()
+
+
+def confirm(message: str, button: str) -> bool:
+    """The person's yes: a system dialog, else their own terminal. Neither: refused."""
+    if has_dialog():
+        try:
+            return dialog(CONFIRM_SCRIPT, message, button) is not None
+        except NoDialog:
+            pass
+    if not has_terminal():
+        raise Stop(OWN_TERMINAL)
+    return terminal_line(f"{message}\n{button}? [y/N] ").strip().lower() in ("y", "yes")
+
+
+def ask_secret(message: str) -> str | None:
+    if has_dialog():
+        try:
+            answer = dialog(SECRET_SCRIPT, message)
+            return None if answer is None else answer.strip()
+        except NoDialog:
+            pass
+    if not has_terminal():
+        raise Stop(OWN_TERMINAL)
+    return getpass.getpass(f"{message} (input is hidden): ").strip()
+
+
+# ── API ─────────────────────────────────────────────────────
+
+
+def api(key: str, method: str, path: str, body: Any = None, token: str | None = None) -> tuple[int, Any]:
+    if not hook.api_allowed():
+        raise Stop("Developer setting AURATEAM_API_URL: only a server on this machine is allowed.")
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(hook.api_base() + path, data=data, method=method)
+    request.add_header("Authorization", f"Bearer {key}")
+    request.add_header("Accept", "application/json")
+    request.add_header("User-Agent", f"aurateam-plugin/{version()}")
+    if data is not None:
+        request.add_header("Content-Type", "application/json")
+    if token:
+        request.add_header(hook.PEER_HEADER, token)
+    try:
+        with hook.opener().open(request, timeout=HTTP_TIMEOUT) as response:
+            return response.status, json.loads(response.read() or b"null")
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, json.loads(exc.read() or b"null")
+        except (OSError, ValueError):
+            return exc.code, None
+    except (OSError, ValueError):
+        return 0, None
+
+
+def error_text(status: int, payload: Any) -> str:
+    if status == 0:
+        return f"AuraTeam did not answer ({hook.api_base()})."
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if isinstance(error, dict):
+        return f"{error.get('code', status)}: {str(error.get('message', ''))[:300]}"
+    return f"AuraTeam answered {status}."
+
+
+def must(key: str, method: str, path: str, body: Any = None, token: str | None = None) -> Any:
+    status, payload = api(key, method, path, body, token)
+    if status not in (200, 201):
+        raise Stop(error_text(status, payload))
+    return payload.get("data") if isinstance(payload, dict) else payload
+
+
+def may_use_account(folder: Path) -> bool:
+    """The person's own key works for an agent only in a folder they trusted, or connected to the project it names."""
+    here = connected(folder)
+    return bool(hook.is_trusted(folder) or (here and hook.may_use(*here)))
+
+
+def account_key(folder: Path, confirmed: bool = False) -> tuple[str, str]:
+    """(source, key) for work on the account itself (list and create projects). ``confirmed``: the person has just
+    said yes to connecting this folder."""
+    if not confirmed and not may_use_account(folder):
+        raise Stop(
+            "This folder is not trusted, so your projects are not listed here: trust this folder first "
+            "(`aurateam trust`), or name the project: `aurateam init --link <slug>` or `--create <slug>`."
+        )
+    env = hook.dev_setting("AURATEAM_API_KEY")
+    if env:
+        return "AURATEAM_API_KEY", env
+    found: tuple[str, str] | None = hook.user_key()
+    if found:
+        return found
+    raise Stop("No AuraTeam key on this machine yet: run `aurateam login`.")
+
+
+def project_key(folder: Path, slug: str) -> tuple[str, str]:
+    try:
+        found = hook.resolve_key(folder, slug)
+    except ValueError as exc:
+        raise Stop(str(exc)) from exc
+    if not found:
+        if not hook.may_use(folder, slug):
+            raise Stop(f"This folder is not connected to '{slug}' on this machine: run `aurateam init --link {slug}`.")
+        hint = "run `aurateam login`" if hook.is_trusted(folder) else "run `aurateam trust` (and `aurateam login`)"
+        raise Stop(f"No key for project '{slug}' here: {hint}.")
+    return found
+
+
+def projects(key: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for page in range(1, 11):
+        status, payload = api(key, "GET", f"/v1/projects?status=active&limit=100&page={page}")
+        if status != 200 or not isinstance(payload, dict):
+            raise Stop(error_text(status, payload))
+        batch = payload.get("data") or []
+        rows.extend(batch)
+        if len(batch) < 100:
+            break
+    return rows
+
+
+def project_url(slug: str, rest: str = "") -> str:
+    return f"/v1/projects/{urllib.parse.quote(slug, safe='')}{rest}"
+
+
+# ── Folders and their files ─────────────────────────────────
+
+
+def current_folder(args: argparse.Namespace) -> Path:
+    return Path(args.dir or hook.dev_setting("AURATEAM_PROJECT_DIR") or os.getcwd()).resolve()
+
+
+def connected(folder: Path) -> tuple[Path, str] | None:
+    found: tuple[Path, str] | None = hook.find_project(str(folder))
+    return found
+
+
+def need_project(folder: Path) -> tuple[Path, str]:
+    found = connected(folder)
+    if not found:
+        raise Stop("This folder is not connected to an AuraTeam project: run `aurateam init`.")
+    return found
+
+
+def write_file(path: Path, text: str, mode: int | None = None) -> None:
+    """Replace a file in a project folder. The folder may be a cloned repository: a symlink there is replaced,
+    never followed."""
+    if mode is None:
+        mode = path.stat().st_mode & 0o777 if path.is_file() and not path.is_symlink() else 0o644
+    fd, tmp = tempfile.mkstemp(prefix=".aurateam-", dir=path.parent)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def own_file(folder: Path, path: Path) -> bool:
+    """A regular file that really lives in the folder (a cloned repository's symlink cannot point us at a secret)."""
+    return path.is_file() and not path.is_symlink() and folder.resolve() in path.resolve().parents
+
+
+# ── Trusted folders ─────────────────────────────────────────
+
+
+def check_trustable(folder: Path) -> None:
+    if folder.is_dir() and folder.stat().st_mode & 0o002:
+        raise Stop(f"{folder} can be written by everyone on this machine: it cannot be trusted or connected.")
+    home = hook.user_home().resolve()
+    if folder == home or folder in home.parents:
+        raise Stop(f"{folder} is too broad to trust: choose a project folder.")
+    if any(ord(c) < 32 or ord(c) == 127 for c in str(folder)) or str(folder) != str(folder).strip():
+        raise Stop("This folder's path cannot be listed (control characters or outer spaces).")
+
+
+def trust_file() -> Path:
+    path: Path = hook.home_dir() / "trusted-folders"
+    return path
+
+
+def state_text(path: Path) -> str:
+    """A file of ours that is about to be rewritten. One others could have written is not carried over."""
+    if not path.exists() and not path.is_symlink():
+        return ""
+    text: str | None = hook.own_text(path)
+    if text is None:
+        raise Stop(f"{path} is not a file only you can write, so it is not used: check it, then `chmod 600` it.")
+    return text
+
+
+def add_trust(folder: Path) -> None:
+    path = trust_file()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    text = state_text(path)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    write_file(path, text + f"{folder}\n", 0o600)
+
+
+def remove_trust(folder: Path) -> bool:
+    path = trust_file()
+    lines = state_text(path).splitlines()
+    kept = [x for x in lines if not (x.strip().startswith("/") and Path(x.strip()).resolve() == folder)]
+    if len(kept) == len(lines):
+        return False
+    write_file(path, "".join(f"{x}\n" for x in kept), 0o600)
+    return True
+
+
+def cmd_trust(args: argparse.Namespace) -> None:
+    folder = current_folder(args)
+    if args.action == "list":
+        listed = hook.trusted_folders()
+        print("Trusted folders:" if listed else "No trusted folders.")
+        for item in listed:
+            print(f"  {item}")
+        return
+    if args.action == "remove":
+        if not any(t == folder for t in hook.trusted_folders()):
+            above = [t for t in hook.trusted_folders() if t in folder.parents]
+            why = f" It is trusted through {above[0]}; remove that folder instead." if above else ""
+            print(f"{folder} is not in the list.{why}")
+            return
+        if not confirm(f"Stop trusting this folder?\n\n{folder}", "Remove"):
+            raise Stop("Cancelled: nothing changed.")
+        remove_trust(folder)
+        print(f"Removed {folder} from the trusted folders.")
+        return
+    if hook.is_trusted(folder):
+        print(f"{folder} is already trusted.")
+        return
+    check_trustable(folder)
+    if not confirm(trust_message(folder), "Trust"):
+        raise Stop("Cancelled: the folder is not trusted.")
+    add_trust(folder)
+    print(f"Trusted {folder}. New sessions here use its .aurateam-role and .aurateam-key files.")
+
+
+def folder_claims(folder: Path) -> str:
+    """What the folder already asks for: shown before the person trusts it."""
+    said = []
+    for name, shape in ((".aurateam-key", hook.SLUG_RE), (".aurateam-role", hook.ROLE_RE)):
+        path = folder / name
+        if path.exists() or path.is_symlink():
+            value = path.read_text(errors="replace").strip()[:80] if own_file(folder, path) else ""
+            said.append(f"It already has {name}: {value if shape.match(value) else '(unreadable)'}")
+    return "".join(f"\n{line}" for line in said)
+
+
+def trust_message(folder: Path) -> str:
+    return (
+        f"Trust this folder and everything under it?\n\n{folder}\n\nIts .aurateam-role and .aurateam-key files will be "
+        "honoured, and agents there may use your own AuraTeam key. Do not trust a repository you did not write."
+        f"{folder_claims(folder)}"
+    )
+
+
+# ── Connected folders ───────────────────────────────────────
+
+
+def bind(folder: Path, slug: str) -> None:
+    """Remember that the person connected this folder to this project: only then may its ``.aurateam`` pick a key."""
+    check_trustable(folder)
+    path = hook.home_dir() / "bindings"
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    state_text(path)
+    pairs = {**hook.bindings(), str(folder.resolve()): slug}
+    write_file(path, "".join(f"{where}\t{what}\n" for where, what in sorted(pairs.items())), 0o600)
+
+
+# ── login ───────────────────────────────────────────────────
+
+
+def store_key(item: str, key: str) -> None:
+    """Into the Keychain through ``security -i`` (commands on stdin), so the key is never on a command line."""
+    account = hook.account()
+    if not ACCOUNT_RE.match(account) or not KEY_RE.match(key):
+        raise Stop("This key or user name cannot be stored.")
+    subprocess.run(
+        [hook.SECURITY, "-i"],
+        input=f'add-generic-password -U -a "{account}" -s "{item}" -w "{key}"\n',
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        env=hook.keychain_environment(),
+    )
+    if hook.keychain(item) != key:
+        raise Stop("The Keychain did not keep the key (this command needs macOS and an unlocked Keychain).")
+
+
+def cmd_login(args: argparse.Namespace) -> None:
+    if sys.platform != "darwin":
+        raise Stop("`login` stores the key in the macOS Keychain: this plugin needs macOS.")
+    key = ask_secret("Paste your AuraTeam API key (Studio → API keys; it is shown there once)")
+    if not key:
+        raise Stop("Cancelled: nothing stored.")
+    if not KEY_RE.match(key):
+        raise Stop("That does not look like an AuraTeam key: nothing stored.")
+    status, payload = api(key, "GET", "/v1/projects?limit=1")
+    if status != 200:
+        raise Stop(f"The key was not accepted, nothing stored. {error_text(status, payload)}")
+    store_key(hook.USER_ITEM, key)
+    print(f"Logged in: the key works and is in the Keychain item {hook.USER_ITEM}.")
+    print("It is used in trusted folders. Next: `aurateam init` in a project folder, then start a new session.")
+
+
+# ── init and project ────────────────────────────────────────
+
+
+def default_slug(folder: Path) -> str:
+    return re.sub(r"[^a-z0-9-]+", "-", folder.name.lower()).strip("-") or "project"
+
+
+def print_projects(rows: list[dict[str, Any]]) -> None:
+    for row in sorted(rows, key=lambda r: str(r.get("slug"))):
+        print(f"  {row.get('slug')}  —  {' '.join(str(row.get('name') or '').split())[:60]}")
+
+
+def git(folder: Path, *args: str) -> str:
+    try:
+        done = subprocess.run(["/usr/bin/git", "-C", str(folder), *args], capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def folder_metadata(folder: Path) -> dict[str, str]:
+    """Facts about the folder for a new project (remote URLs lose any user:password@)."""
+    meta = {
+        "local_folder": str(folder).replace(str(hook.user_home()), "~", 1),
+        "connected_by": "aurateam-plugin",
+        "connected_at": datetime.date.today().isoformat(),
+    }
+    remote = re.sub(r"//[^/@]+@", "//", git(folder, "remote", "get-url", "origin"))
+    if remote:
+        meta["repo"] = remote
+    branch = git(folder, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").removeprefix("origin/")
+    branch = branch or git(folder, "branch", "--show-current")
+    if branch:
+        meta["default_branch"] = branch
+    return meta
+
+
+def memory_dir(folder: Path) -> Path | None:
+    """Claude Code's memory folder for this folder. A linked one belongs to another project: not imported."""
+    claude = Path(hook.dev_setting("CLAUDE_CONFIG_DIR") or hook.user_home() / ".claude")
+    path = claude / "projects" / re.sub(r"[/.]", "-", str(folder)) / "memory"
+    return path if path.is_dir() and not path.is_symlink() else None
+
+
+def memory_files(folder: Path) -> list[Path]:
+    path = memory_dir(folder)
+    if not path:
+        return []
+    return [f for f in sorted(path.glob("*.md")) if not f.name.startswith("MEMORY") and own_file(path, f)]
+
+
+def frontmatter(text: str) -> tuple[dict[str, str], str]:
+    match = re.match(r"^---\n(.*?)\n---\n?(.*)$", text, re.S)
+    if not match:
+        return {}, text.strip()
+    meta = {}
+    for line in match.group(1).splitlines():
+        field = re.match(r"^\s*(name|description|type):\s*(.*)$", line)
+        if field:
+            meta[field.group(1)] = field.group(2).strip().strip('"')
+    return meta, match.group(2).strip()
+
+
+def import_memory(key: str, slug: str, folder: Path) -> list[str]:
+    """CLAUDE.md as the project's instructions and the folder's memories. What the project already has stays."""
+    said = []
+    claude_md = folder / "CLAUDE.md"
+    if own_file(folder, claude_md):
+        status, _ = api(key, "GET", project_url(slug, "/docs/claude-md"))
+        if status == 404:
+            body = {"title": "Project instructions (CLAUDE.md)", "body": claude_md.read_text(), "position": 0}
+            status, payload = api(key, "PUT", project_url(slug, "/docs/claude-md"), body)
+            said.append("imported CLAUDE.md" if status in (200, 201) else f"CLAUDE.md not imported ({error_text(status, payload)})")
+    count, failed = 0, []
+    for position, path in enumerate(memory_files(folder)):
+        meta, text = frontmatter(path.read_text(errors="replace"))
+        name = re.sub(r"[^a-z0-9-]+", "-", (meta.get("name") or path.stem).lower()).strip("-")
+        if not text or not name:
+            continue
+        status, _ = api(key, "GET", project_url(slug, f"/memories/{name}"))
+        if status != 404:
+            continue
+        description = meta.get("description") or text.splitlines()[0]
+        body = {
+            "title": name.replace("-", " ")[:255],
+            "description": description[:500],
+            "type": meta.get("type") if meta.get("type") in MEMORY_TYPES else "project",
+            "body": text,
+            "position": position,
+        }
+        status, _ = api(key, "PUT", project_url(slug, f"/memories/{name}"), body)
+        if status in (200, 201):
+            count += 1
+        else:
+            failed.append(name)
+    if count:
+        said.append(f"imported {count} memories")
+    if failed:
+        said.append(f"{len(failed)} memories were refused: {', '.join(failed[:5])}")
+    return said
+
+
+def ensure_project_key(key: str, slug: str, project: dict[str, Any]) -> str:
+    item = f"aurateam-{slug}-project-key"
+    if hook.keychain(item, hook.account()):
+        return "a project key is already in the Keychain"
+    if sys.platform != "darwin":
+        return "no project key made (no Keychain here)"
+    body = {
+        "name": f"Coding agents · {os.uname().nodename.split('.')[0]} · {slug}",
+        "project_id": project["id"],
+        "workspace_id": project.get("workspace_id"),
+        "role": "member",
+        "scopes": PROJECT_KEY_SCOPES,
+        "description": "aurateam init",
+    }
+    status, payload = api(key, "POST", "/v1/api-keys", body)
+    data = (payload or {}).get("data") if isinstance(payload, dict) else None
+    made = isinstance(data, dict) and (data.get("key") or data.get("api_key") or data.get("secret"))
+    if status not in (200, 201) or not made:
+        return "no project key made (your key may not create keys); trusted sessions use your own key"
+    store_key(item, str(made))
+    return f"made a project key (Keychain item {item})"
+
+
+def memory_note(slug: str) -> str:
+    return (
+        f"- Memory lives in AuraTeam project `{slug}` (`.aurateam`): use the `aurateam-home` skill — "
+        f'`project_open("{slug}")` first, `memory_save` to save. Never write local memory files.\n'
+        f"- Handoff: the pinned `handoff` memory in AuraTeam project `{slug}`; never write the handoff to disk."
+    )
+
+
+def cmd_init(args: argparse.Namespace) -> None:
+    folder = current_folder(args)
+    slug = args.create or args.link
+    here = connected(folder)
+    if not slug:
+        source, key = account_key(folder)
+        rows = projects(key)
+        if here:
+            print(f"{folder} is already connected to project '{here[1]}' (from {here[0] / '.aurateam'}).")
+        print(f"Projects your key ({source}) can see:")
+        print_projects(rows)
+        print(f"\nThen: `aurateam init --link <slug>`, or `aurateam init --create {default_slug(folder)}` for a new one.")
+        return
+    if not hook.SLUG_RE.match(slug):
+        raise Stop("A project slug here is lowercase letters, digits and '-'.")
+    if args.role and not hook.ROLE_RE.match(args.role):
+        raise Stop("A role name is 2 to 63 lowercase letters, digits and '-', starting with a letter.")
+    check_trustable(folder)
+    importing = not args.no_import
+    memories = len(memory_files(folder)) if importing else 0
+    plan = [
+        f"Connect this folder to the AuraTeam project '{slug}'{' (new)' if args.create else ''}:",
+        str(folder),
+        "",
+        "• write .aurateam and a note in CLAUDE.md",
+        "• TRUST the folder: its role and key files are honoured and agents there may use your own key",
+    ]
+    if importing:
+        plan.append(f"• copy CLAUDE.md and {memories} local memories into the project (nothing there is overwritten)")
+    if sys.platform == "darwin" and not hook.keychain(f"aurateam-{slug}-project-key", hook.account()):
+        plan.append(f"• make a key for this project only (role member; {', '.join(PROJECT_KEY_SCOPES)})")
+    if args.role:
+        plan.append(f"• use the role '{args.role}' here (created if the project has none by that name)")
+    if folder_claims(folder):
+        plan.append(folder_claims(folder))
+    if not confirm("\n".join(plan), "Connect"):
+        raise Stop("Cancelled: nothing changed.")
+    _, key = account_key(folder, confirmed=True)
+    project = next((p for p in projects(key) if p.get("slug") == slug), None)
+    if args.link and not project:
+        raise Stop(f"No project '{slug}' for your key. Pick one from `aurateam init`, or use --create.")
+    if args.create and project:
+        raise Stop(f"Project '{slug}' already exists: use `aurateam init --link {slug}`.")
+    done = []
+    if args.create:
+        body: dict[str, Any] = {"slug": slug, "name": args.name or folder.name, "metadata": folder_metadata(folder)}
+        if args.workspace:
+            body["workspace_id"] = args.workspace
+        project = must(key, "POST", "/v1/projects", body)
+        done.append(f"created project {slug}")
+    assert project is not None
+    done.append(ensure_project_key(key, slug, project))
+    write_file(folder / ".aurateam", slug + "\n")
+    bind(folder, slug)
+    if not any(t == folder or t in folder.parents for t in hook.trusted_folders()):
+        add_trust(folder)
+    done.append("wrote .aurateam and trusted the folder")
+    if importing:
+        done.extend(import_memory(key, slug, folder))
+    claude_md = folder / "CLAUDE.md"
+    if not claude_md.exists() or own_file(folder, claude_md):
+        text = claude_md.read_text() if claude_md.exists() else ""
+        if f"AuraTeam project `{slug}`" not in text:
+            gap = "\n" if text and not text.endswith("\n") else ""
+            write_file(claude_md, f"{text}{gap}\n## Memory home: AuraTeam\n{memory_note(slug)}\n")
+            done.append("added a note to CLAUDE.md (not committed)")
+    if args.role:
+        _, own = project_key(folder, slug)
+        known = must(own, "GET", project_url(slug, "/roles")) or []
+        if not any(r.get("slug") == args.role for r in known):
+            must(key, "PUT", project_url(slug, f"/roles/{args.role}"), {"description": f"{args.role} of {slug}"})
+            done.append(f"created the role {args.role}")
+        done.extend(take_role(folder, folder, slug, args.role, args.session))
+    print(f"Connected {folder} to project '{slug}':")
+    for line in done:
+        print(f"  • {line}")
+    print("Start a new session here: it registers by itself and gets its mail.")
+
+
+def cmd_project(args: argparse.Namespace) -> None:
+    folder = current_folder(args)
+    here = connected(folder)
+    if not args.slug:
+        print(f"Project: {here[1]} (from {here[0] / '.aurateam'})" if here else "This folder has no project.")
+        _, key = account_key(folder)
+        print("Projects you can pick:")
+        print_projects(projects(key))
+        print("\nChange with `aurateam project <slug>`" if here else "\nConnect with `aurateam init --link <slug>`")
+        return
+    root, old = need_project(folder)
+    slug = args.slug
+    if slug == old:
+        print(f"This folder already uses project '{slug}'.")
+        return
+    _, key = account_key(folder)
+    if not any(p.get("slug") == slug for p in projects(key)):
+        raise Stop(f"No project '{slug}' for your key.")
+    if not confirm(f"Move this folder's memory and mail from project '{old}' to '{slug}'?\n\n{root}", "Change"):
+        raise Stop("Cancelled: nothing changed.")
+    write_file(root / ".aurateam", slug + "\n")
+    bind(root, slug)
+    print(f"This folder now uses project '{slug}'.")
+    role = root / ".aurateam-role"
+    if role.exists() or role.is_symlink():
+        role.unlink()
+        print("The old project's role was cleared: pick one with `aurateam role`.")
+    print("Start a new session here so the connection and mail follow.")
+
+
+# ── role ────────────────────────────────────────────────────
+
+
+def find_session(session_id: str | None) -> tuple[str, Path, dict[str, Any]] | None:
+    """(app, state file, state) of THIS session: by the AuraTeam id the agent was told, else by the app's own id."""
+    sessions = hook.home_dir() / "sessions"
+    for env, app in (("CLAUDE_CODE_SESSION_ID", "claude-code"), ("CODEX_THREAD_ID", "codex")):
+        own = os.environ.get(env)
+        if own and not session_id:
+            path = hook.state_path(app, own)
+            state = hook.load_state(path)
+            if state.get("token"):
+                return app, path, state
+    if not session_id:
+        return None
+    for path in sorted(sessions.glob("*.json")):
+        state = hook.load_state(path)
+        owner = next((a for a in hook.APPS if path.name.startswith(a + "-")), None)
+        if owner and state.get("session_id") == session_id and state.get("token"):
+            return owner, path, state
+    return None
+
+
+def claim(folder: Path, root: Path, slug: str, role: str, session_id: str | None) -> str:
+    """Register this very session again with the role: the server returns the same session, holding it."""
+    found = find_session(session_id)
+    fallback = (
+        f'To take it in this session, call the aurateam `peer_register` tool with project="{slug}", role="{role}" and '
+        "your app and app_session_id."
+    )
+    if not found:
+        return f"No hook session found here. {fallback}"
+    app, path, state = found
+    app_session = state.get("app_session_id")
+    if not app_session:
+        return f"This session predates the plugin. {fallback}"
+    _, key = project_key(root, slug)
+    body = {
+        "label": hook.session_label(app, app_session, str(folder), float(state.get("started") or 0)),
+        "app": app,
+        "app_session_id": app_session,
+        "role": role,
+    }
+    status, payload = api(key, "POST", project_url(slug, "/sessions"), body)
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if status not in (200, 201) or not isinstance(data, dict) or not data.get("session"):
+        raise Stop(f"The role was not taken. {error_text(status, payload)}")
+    hook.save_state(path, {**state, "token": data["session"], "session_id": data.get("session_id")})
+    return f"This session ({data.get('session_id')}) now holds the role '{role}'."
+
+
+def take_role(folder: Path, root: Path, slug: str, role: str, session_id: str | None) -> list[str]:
+    """Claim first: a refusal (ROLE_HELD, ROLE_NOT_CLAIMABLE) saves nothing."""
+    result = claim(folder, root, slug, role, session_id)
+    write_file(root / ".aurateam-role", role + "\n")
+    said = [result, f"saved in {root / '.aurateam-role'}: new sessions here take it"]
+    if not hook.is_trusted(root):
+        said.append("this folder is NOT trusted, so the saved role is ignored until you run `aurateam trust`")
+    return said
+
+
+def saved_role(root: Path) -> str | None:
+    path = root / ".aurateam-role"
+    if not own_file(root, path):
+        return None
+    role = path.read_text().strip()
+    return role if hook.ROLE_RE.match(role) else None
+
+
+def cmd_role(args: argparse.Namespace) -> None:
+    folder = current_folder(args)
+    root, slug = need_project(folder)
+    current = saved_role(root)
+    if args.name and current and args.name != current:
+        if not confirm(f"Change this folder's role from '{current}' to '{args.name}'?\n\n{root}", "Change"):
+            raise Stop("Cancelled: nothing changed.")
+    if args.name == "none":
+        path = root / ".aurateam-role"
+        if path.exists() or path.is_symlink():
+            path.unlink()
+        print("Cleared: new sessions here take no role. A role this session already holds is released when it ends.")
+        return
+    _, key = project_key(root, slug)
+    roles = must(key, "GET", project_url(slug, "/roles")) or []
+    if not args.name:
+        print(f"Roles of project '{slug}' (saved here: {saved_role(root) or 'none'}):")
+        for role in roles:
+            about = " ".join(str(role.get("description") or "").split())[:70]
+            print(f"  {role.get('slug')}  [{role.get('holders')}]  {about}")
+        if not roles:
+            print("  (none yet)")
+        print("\nPick with `aurateam role <name>`, or `aurateam role none`.")
+        return
+    if not any(r.get("slug") == args.name for r in roles):
+        raise Stop(f"ROLE_UNKNOWN: project '{slug}' has no role by that name. `aurateam role` lists them.")
+    for line in take_role(folder, root, slug, args.name, args.session):
+        print(line)
+
+
+# ── status ──────────────────────────────────────────────────
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    folder = current_folder(args)
+    here = connected(folder)
+    print(f"AuraTeam plugin {version()}")
+    print(f"Folder:  {folder} ({'trusted' if hook.is_trusted(folder) else 'not trusted'})")
+    if not here:
+        logged = "yes" if sys.platform == "darwin" and hook.keychain(hook.USER_ITEM) else "no"
+        print(f"Project: none (run `aurateam init`). Logged in: {logged}")
+        return
+    root, slug = here
+    print(f"Project: {slug}")
+    print(f"Role:    {saved_role(root) or 'none'}" + ("" if hook.is_trusted(root) else " (ignored: not trusted)"))
+    try:
+        source, key = project_key(root, slug)
+    except Stop as exc:
+        print(f"Key:     {exc}")
+        return
+    print(f"Key:     {source}")
+    found = find_session(args.session)
+    if not found:
+        print("Session: none found for this conversation (the hooks register one when a session starts)")
+        return
+    state = found[2]
+    print(f"Session: {state.get('session_id')}")
+    status, payload = api(key, "GET", project_url(slug, "/inbox?peek=1"), token=str(state["token"]))
+    if status == 200 and isinstance(payload, dict):
+        print(f"Unread:  {len((payload.get('data') or {}).get('messages') or [])}")
+    else:
+        print(f"Unread:  unknown ({error_text(status, payload)})")
+
+
+# ── Antigravity ─────────────────────────────────────────────
+
+WORKSPACE_PLUGIN = (".agents", "plugins", "aurateam-folder")
+
+
+def load_bridge() -> Any:
+    path = HERE / "aurateam-mcp"
+    loader = importlib.machinery.SourceFileLoader("aurateam_mcp", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def servers(path: Path) -> str:
+    """What one ``mcp_config.json`` says about AuraTeam: the command only, never environment values."""
+    if not path.is_file():
+        return "not there"
+    try:
+        server = json.loads(path.read_text()).get("mcpServers", {}).get("aurateam")
+    except (ValueError, AttributeError):
+        return "not plain JSON"
+    if not isinstance(server, dict):
+        return "no aurateam server"
+    words = [server.get("command"), *(server.get("args") or []), server.get("url")]
+    return "aurateam: " + " ".join(str(w) for w in words if w)
+
+
+def antigravity_check(folder: Path) -> None:
+    gemini = hook.user_home() / ".gemini"
+    plugin = gemini / "config" / "plugins" / "aurateam"
+    here = connected(folder)
+    root = here[0] if here else folder
+    local = root.joinpath(*WORKSPACE_PLUGIN)
+    bridge = load_bridge()
+    print("Antigravity reads MCP servers from these files (not from .mcp.json, which is Claude Code's):")
+    # (what, file, the folder Antigravity starts that server in, whether it is the one-server-for-all form)
+    for what, path, start, wide in (
+        ("global", gemini / "config" / "mcp_config.json", Path("/"), False),
+        ("plugin", plugin / "mcp_config.json", plugin, True),
+        ("this workspace", local / "mcp_config.json", local, False),
+    ):
+        said = servers(path)
+        print(f"  {what}: {path}\n    {said}")
+        if not said.startswith("aurateam: "):
+            continue
+        if "/.local/bin/aurateam-mcp" in said:
+            print("    the earlier hand-made bridge: it exits when started outside a trusted project folder")
+            continue
+        chosen = bridge.choose_key(wide, str(start))
+        print(f"    started in {start}: " + (f"key {chosen[0]}" if chosen else "NO key, so no AuraTeam tools"))
+    older = gemini / "antigravity" / "mcp_config.json"
+    if older.is_symlink():
+        print(f"  ({older} is a link to {older.resolve()})")
+    try:
+        enabled = json.loads((gemini / "config" / "config.json").read_text())["plugins"]["aurateam"].get("enabled")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        enabled = None
+    print(f"Plugin: {'installed' if (plugin / 'plugin.json').is_file() else 'NOT installed'}, enabled: {enabled}")
+    if not (local / "mcp_config.json").is_file():
+        print("For AuraTeam tools in a project: `aurateam antigravity connect` in that folder.")
+    print("A new plugin needs no restart; restart a server that is already running under MCP Servers settings.")
+
+
+def antigravity_connect(folder: Path) -> None:
+    """A plugin inside the workspace: Antigravity starts its server there, so the folder's own project and the usual
+    key rules apply. The server Antigravity runs for all workspaces has no folder and therefore no key."""
+    root, slug = need_project(folder)
+    if not hook.may_use(root, slug):
+        raise Stop(f"Connect this folder first: `aurateam init --link {slug}`.")
+    target = root.joinpath(*WORKSPACE_PLUGIN)
+    for part in (root / ".agents", root / ".agents" / "plugins", target):
+        if part.is_symlink():
+            raise Stop(f"{part} is a link: not writing through it.")
+    if not confirm(f"Give Antigravity the AuraTeam tools of project '{slug}' in this folder?\n\n{root}", "Add"):
+        raise Stop("Cancelled: nothing changed.")
+    target.mkdir(parents=True, exist_ok=True)
+    server = {"type": "stdio", "command": "/usr/bin/python3", "args": ["-I", str(HERE / "aurateam-mcp")]}
+    about = {"name": "aurateam-folder", "version": version(), "description": f"AuraTeam tools for project {slug}"}
+    write_file(target / "plugin.json", json.dumps(about, indent=2) + "\n")
+    write_file(target / "mcp_config.json", json.dumps({"mcpServers": {"aurateam": server}}, indent=2) + "\n")
+    exclude = root / ".git" / "info" / "exclude"
+    line = "/".join(WORKSPACE_PLUGIN) + "/"
+    if own_file(root, exclude) and line not in exclude.read_text():
+        write_file(exclude, exclude.read_text().rstrip("\n") + f"\n{line}\n")
+    print(f"Added {target} (it names a path on this machine: do not commit it).")
+    antigravity_check(folder)
+
+
+def cmd_antigravity(args: argparse.Namespace) -> None:
+    (antigravity_connect if args.action == "connect" else antigravity_check)(current_folder(args))
+
+
+def parser() -> argparse.ArgumentParser:
+    top = argparse.ArgumentParser(prog="aurateam", description="AuraTeam for coding agents")
+    top.add_argument("--version", action="version", version=version())
+    shared = argparse.ArgumentParser(add_help=False)
+    shared.add_argument("--dir", help="the project folder (default: the current one)")
+    shared.add_argument("--session", help="this session's AuraTeam id (ps_…), when the app does not name it")
+    sub = top.add_subparsers(dest="command", required=True)
+    sub.add_parser("login", parents=[shared]).set_defaults(run=cmd_login)
+    init = sub.add_parser("init", parents=[shared])
+    target = init.add_mutually_exclusive_group()
+    target.add_argument("--create", metavar="SLUG")
+    target.add_argument("--link", metavar="SLUG")
+    init.add_argument("--name")
+    init.add_argument("--workspace", help="workspace id (needed only with an organisation-wide key)")
+    init.add_argument("--role")
+    init.add_argument("--no-import", action="store_true")
+    init.set_defaults(run=cmd_init)
+    project = sub.add_parser("project", parents=[shared])
+    project.add_argument("slug", nargs="?")
+    project.set_defaults(run=cmd_project)
+    role = sub.add_parser("role", parents=[shared])
+    role.add_argument("name", nargs="?")
+    role.set_defaults(run=cmd_role)
+    trust = sub.add_parser("trust", parents=[shared])
+    trust.add_argument("action", nargs="?", default="add", choices=["add", "remove", "list"])
+    trust.set_defaults(run=cmd_trust)
+    sub.add_parser("status", parents=[shared]).set_defaults(run=cmd_status)
+    antigravity = sub.add_parser("antigravity", parents=[shared], help="which MCP config Antigravity loads here")
+    antigravity.add_argument("action", nargs="?", default="check", choices=["check", "connect"])
+    antigravity.set_defaults(run=cmd_antigravity)
+    return top
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
+    try:
+        args.run(args)
+    except Stop as exc:
+        print(f"aurateam: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:  # never a traceback: it could carry a request, and so a key
+        print(f"aurateam: failed ({type(exc).__name__})", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

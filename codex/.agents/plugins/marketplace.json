@@ -1,0 +1,20 @@
+{
+  "name": "aurateam",
+  "interface": {
+    "displayName": "AuraTeam"
+  },
+  "plugins": [
+    {
+      "name": "aurateam",
+      "source": {
+        "source": "local",
+        "path": "./plugins/aurateam"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

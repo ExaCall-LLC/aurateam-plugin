@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "aurateam": {
+      "command": "/usr/bin/python3",
+      "args": [
+        "-I",
+        "{{AURATEAM_ROOT}}/plugins/aurateam/bin/aurateam-mcp"
+      ]
+    }
+  }
+}

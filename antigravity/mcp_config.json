@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "aurateam": {
+      "type": "stdio",
+      "command": "/usr/bin/python3",
+      "args": [
+        "-I",
+        "{{AURATEAM_ROOT}}/bin/aurateam-mcp",
+        "--user-wide"
+      ]
+    }
+  }
+}

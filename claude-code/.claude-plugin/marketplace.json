@@ -1,0 +1,13 @@
+{
+  "name": "aurateam",
+  "owner": {
+    "name": "AuraTeam"
+  },
+  "plugins": [
+    {
+      "name": "aurateam",
+      "source": "./plugins/aurateam",
+      "description": "AuraTeam for coding agents: project memory, mail between agents, roles and folder commands."
+    }
+  ]
+}

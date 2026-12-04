@@ -1,0 +1,8 @@
+{
+  "name": "aurateam",
+  "version": "0.1.0",
+  "description": "AuraTeam for coding agents: project memory, mail between agents, roles and folder commands.",
+  "author": {
+    "name": "AuraTeam"
+  }
+}

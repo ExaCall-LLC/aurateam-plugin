@@ -1,0 +1,18 @@
+{
+  "aurateam-inbox": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "/usr/bin/python3 -I \"{{AURATEAM_ROOT}}/bin/aurateam-inbox-hook\" --app antigravity",
+        "timeout": 20
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "/usr/bin/python3 -I \"{{AURATEAM_ROOT}}/bin/aurateam-inbox-hook\" --app antigravity",
+        "timeout": 20
+      }
+    ]
+  }
+}

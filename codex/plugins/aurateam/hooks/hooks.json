@@ -1,0 +1,49 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 -I \"{{AURATEAM_ROOT}}/plugins/aurateam/bin/aurateam-inbox-hook\" --app codex",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 -I \"{{AURATEAM_ROOT}}/plugins/aurateam/bin/aurateam-inbox-hook\" --app codex",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 -I \"{{AURATEAM_ROOT}}/plugins/aurateam/bin/aurateam-inbox-hook\" --app codex",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 -I \"{{AURATEAM_ROOT}}/plugins/aurateam/bin/aurateam-inbox-hook\" --app codex",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
