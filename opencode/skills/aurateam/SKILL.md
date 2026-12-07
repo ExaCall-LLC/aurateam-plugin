@@ -38,5 +38,7 @@ Rules:
   connect and project changes are confirmed by the user in a system dialog; if they cancel, stop there.
 - `role <name>` takes the role for this session. A refusal (`ROLE_HELD`, `ROLE_NOT_CLAIMABLE`, `ROLE_UNKNOWN`) is
   shown to the user as it is; do not force it. If the script says to call `peer_register`, do that.
-- After `init` or `project`, the user starts a new session in the folder so the connection and mail follow.
+- `init` does everything itself in one confirmation (project named after the folder, files, trust, memory import,
+  description and facts, the app's setup): the agent only runs it, never creates the project by hand. The project's
+  tools work in this session right away; after `project <slug>` the user starts a new session.
 - A folder that is already connected and trusted needs none of this: the session registers itself and gets its mail.

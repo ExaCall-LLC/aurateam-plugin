@@ -14,11 +14,11 @@ the plugin does nothing.
 Download the installer of one version, check its fingerprint, run it:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/ExaCall-LLC/aurateam-plugin/v0.3.0/install.sh
+curl -fsSLO https://raw.githubusercontent.com/ExaCall-LLC/aurateam-plugin/v0.4.0/install.sh
 ```
 
 ```bash
-echo "0412e80a81d60e4c613a98f27e03c6af19d2775ddd7c31df269384f831b7803d  install.sh" | shasum -a 256 -c
+echo "51f69e1cb9c7e09c1d7c8626880ed6b0dba62b303c1ba43e6b3fdc9931c5d913  install.sh" | shasum -a 256 -c
 ```
 
 ```bash
@@ -34,23 +34,24 @@ is left. No sudo. `bash install.sh --dry-run` shows the plan and changes nothing
 ### One app only
 
 ```bash
-d=$(mktemp -d) && git -c advice.detachedHead=false clone -q --depth 1 --branch v0.3.0 https://github.com/ExaCall-LLC/aurateam-plugin "$d" && python3 "$d/install.py" codex
+d=$(mktemp -d) && git -c advice.detachedHead=false clone -q --depth 1 --branch v0.4.0 https://github.com/ExaCall-LLC/aurateam-plugin "$d" && python3 "$d/install.py" codex
 ```
 
 Replace `codex` with `claude-code`, `opencode` or `antigravity`.
 
-In Codex, then run `/hooks` and trust the AuraTeam hooks (Codex skips untrusted hooks silently).
+For Codex the installer trusts the AuraTeam hooks itself; only if it says it could not, open Codex and run `/hooks`
+to trust them (Codex skips untrusted hooks silently).
 
 Then, once: `aurateam login`. Your browser opens: sign in to [AuraTeam Studio](https://studio.aurateam.ai), type the
 code your terminal shows and approve. Your own key goes into the macOS Keychain; it expires and can be revoked in Studio. (Pasting a key
-made in Studio: `aurateam login --paste`.) In each project folder: `aurateam init`. In Claude Code and OpenCode type
+made in Studio: `aurateam login --paste`.) In each project folder: `aurateam init` (one confirmation: it creates or links the project, copies the folder's memory and fills the description; the tools work at once). In Claude Code and OpenCode type
 `/aurateam <command>`; in every app plain words such as "aurateam status" work.
 
 ## Antigravity: tools per project
 
 Antigravity starts its shared servers outside your project, so they cannot know which project you are in. In each
-connected folder, ask the agent for "aurateam antigravity connect" (it adds a small plugin under `.agents/plugins/`;
-do not commit it). "aurateam antigravity" shows which configuration files Antigravity loads and what each gets.
+project folder, `aurateam init` adds a small plugin under `.agents/plugins/` (do not commit it; "aurateam antigravity
+connect" does only that step). "aurateam antigravity" shows which configuration files Antigravity loads and what each gets.
 
 ## Versions
 

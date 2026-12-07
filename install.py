@@ -11,6 +11,7 @@ import copy
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import stat
@@ -230,11 +231,114 @@ def remove_from_claude_settings(home: Path, target: Path) -> None:
     save_claude_settings(path, data, markets, plugins)
 
 
-def backup(path: Path) -> Path:
+# ── The watcher in Claude Code's own settings ───────────────
+# A plugin's hooks should run the watcher too, but a session that was not woken by mail showed that nothing
+# else can be relied on, so the same two entries are also written into ``settings.json`` (the one place the docs name
+# for `asyncRewake`). Only one watcher runs per session (the hook script holds a lock), so both together do no harm.
+
+WATCHER_FLAGS = "--app claude-code --wait --rewake"
+WATCHER_EVENTS = (("SessionStart", "startup|resume|clear"), ("Stop", None))
+
+
+def watcher_command(target: Path) -> str:
+    return f'/usr/bin/python3 -I "{stable(target)}/bin/aurateam-inbox-hook" {WATCHER_FLAGS}'
+
+
+def is_our_watcher(hook: Any) -> bool:
+    command = hook.get("command") if isinstance(hook, dict) else None
+    return isinstance(command, str) and "aurateam-inbox-hook" in command and command.endswith(WATCHER_FLAGS)
+
+
+def hook_groups(data: dict[str, Any], event: str) -> list[Any]:
+    section = data.get("hooks", {})
+    groups = section.get(event, []) if isinstance(section, dict) else None
+    if not isinstance(groups, list) or not isinstance(section, dict):
+        raise SystemExit("hooks in settings.json have an unexpected shape, so they were NOT changed.")
+    return groups
+
+
+def add_watcher_hook(home: Path, target: Path) -> bool:
+    """Merge the watcher into ``~/.claude/settings.json``: never replaces another hook, safe to repeat. True when the
+    file changed."""
+    path = claude_settings(home)
+    data = read_json(path) if path.exists() else {}
+    if not isinstance(data, dict):
+        raise SystemExit(f"{path} has an unexpected shape, so it was NOT changed.")
+    wanted = {"type": "command", "command": watcher_command(target), "timeout": 86400, "asyncRewake": True}
+    changed = False
+    for event, matcher in WATCHER_EVENTS:
+        groups = hook_groups(data, event)
+        present = False
+        for group in groups:
+            inner = group.get("hooks") if isinstance(group, dict) else None
+            if not isinstance(inner, list):
+                continue
+            for position, hook in enumerate(inner):
+                if is_our_watcher(hook):
+                    if hook == wanted and not present:
+                        present = True
+                    else:  # an older path, or a second copy
+                        inner[position] = None
+                        changed = True
+            inner[:] = [h for h in inner if h is not None]
+        if not present:
+            group = {"hooks": [dict(wanted)]}
+            if matcher:
+                group["matcher"] = matcher
+            groups.append(group)
+            changed = True
+        groups[:] = [g for g in groups if not (isinstance(g, dict) and g.get("hooks") == [])]
+        data.setdefault("hooks", {})[event] = groups
+    if changed:
+        if path.exists():
+            backup_watcher_settings(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_data(path, data)
+    return changed
+
+
+def remove_watcher_hook(home: Path) -> bool:
+    """Take our watcher entries out again (only ours), dropping what that leaves empty. True when the file changed."""
+    path = claude_settings(home)
+    if not path.exists():
+        return False
+    data = read_json(path)
+    if not isinstance(data, dict) or not isinstance(data.get("hooks"), dict):
+        return False
+    changed = False
+    for event, _ in WATCHER_EVENTS:
+        groups = hook_groups(data, event)
+        for group in groups:
+            inner = group.get("hooks") if isinstance(group, dict) else None
+            if isinstance(inner, list) and any(is_our_watcher(h) for h in inner):
+                inner[:] = [h for h in inner if not is_our_watcher(h)]
+                changed = True
+        groups[:] = [g for g in groups if not (isinstance(g, dict) and g.get("hooks") == [])]
+        if not groups:
+            data["hooks"].pop(event, None)
+    if not changed:
+        return False
+    if not data["hooks"]:
+        del data["hooks"]
+    backup_watcher_settings(path)
+    write_data(path, data)
+    return True
+
+
+def backup(path: Path, tag: str = "") -> Path:
     """A copy beside the file, never over an earlier one."""
-    copy = path.with_name(f"{path.name}.before-aurateam-{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 10**9:09d}")
+    stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 10**9:09d}"
+    copy = path.with_name(f"{path.name}.before-aurateam-{tag}{stamp}")
     shutil.copy2(path, copy)
     return copy
+
+
+def backup_watcher_settings(path: Path) -> None:
+    """The settings as they were before a watcher change; only the newest such copy is kept (the earlier ones hold
+    nothing the person had that this one does not)."""
+    for old in path.parent.glob(f"{path.name}.before-aurateam-watcher-*"):
+        old.unlink(missing_ok=True)
+    print(f"Kept the earlier {path.name} as {backup(path, 'watcher-').name}.")
 
 
 def read_json(path: Path) -> Any:
@@ -681,13 +785,24 @@ def register(
         except (OSError, subprocess.TimeoutExpired):  # it cannot be started, or never finishes
             register_claude_by_settings(home, target)
             notes["claude_settings_fallback"] = True
+        try:  # an extra: a settings file it cannot change leaves the plugin installed and the run going
+            if add_watcher_hook(home, target):
+                notes["claude_watcher_hook"] = True
+                print("Added the mail watcher to Claude Code's settings (idle sessions are woken by new mail).")
+        except (SystemExit, OSError) as exc:
+            print(f"The mail watcher was not added to Claude Code's settings: {exc}")
     elif app == "codex":
         codex = program or shutil.which("codex") or CODEX_APP
         run(codex, "plugin", "remove", "aurateam@aurateam", check=False)
         run(codex, "plugin", "marketplace", "remove", "aurateam", check=False)
         run(codex, "plugin", "marketplace", "add", str(target))
         run(codex, "plugin", "add", "aurateam@aurateam")
-        print("Now open codex, run /hooks and trust the AuraTeam hooks.")
+        left = trust_codex_hooks(codex, home, target=target)
+        if left:
+            print(left)
+            notes["codex_hooks_untrusted"] = True
+        else:
+            print("Trusted the AuraTeam hooks in Codex.")
     elif app == "opencode":
         config = home / ".config" / "opencode" / "plugins"
         config.mkdir(parents=True, exist_ok=True)
@@ -698,10 +813,140 @@ def register(
         enable_antigravity(home / ".gemini" / "config" / "config.json")
         cli = target / "bin" / "aurateam"
         print(f"Installed into {target}. Antigravity picks a new plugin up without a restart.")
-        print("Its AuraTeam tools are added per project: in each connected folder run")
-        print(f'  /usr/bin/python3 -I "{cli}" antigravity connect')
-        print(f'Check what Antigravity will load:\n  /usr/bin/python3 -I "{cli}" antigravity')
+        print("Its AuraTeam tools are added per project by `aurateam init` in that folder. To check what it loads:")
+        print(f'  /usr/bin/python3 -I "{cli}" antigravity')
     return notes
+
+
+# ── Codex: trust the plugin's hooks without the /hooks screen ──
+# Codex skips a hook until its hash is trusted. Its app-server lists the hooks (with the hash they have now) and writes
+# config like the /hooks screen does; only hooks of THIS plugin are trusted, and only the ones listed as untrusted or
+# changed. Anything that goes wrong leaves the person the old step (`/hooks`).
+
+CODEX_PLUGIN_ID = "aurateam@aurateam"
+RPC_SECONDS = 30
+
+
+class AppServer:
+    """A JSON-RPC conversation with ``codex app-server`` over its stdin and stdout. Lines are read from the raw pipe
+    with our own buffer: a second line that arrived with the first is never missed."""
+
+    def __init__(self, program: str, home: Path, seconds: float = RPC_SECONDS) -> None:
+        self.seconds = seconds
+        env = {**os.environ, "HOME": str(home)}
+        self.process = subprocess.Popen(
+            [program, "app-server"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+        )
+        self.next_id = 0
+        self.buffer = b""
+
+    def read_line(self, deadline: float) -> bytes | None:
+        """The next complete line, or None at the end of the output or the deadline."""
+        assert self.process.stdout is not None
+        fd = self.process.stdout.fileno()
+        while b"\n" not in self.buffer:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([fd], [], [], left)[0]:
+                return None
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                return None
+            self.buffer += chunk
+        line, _, self.buffer = self.buffer.partition(b"\n")
+        return line
+
+    def call(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        assert self.process.stdin is not None
+        self.next_id += 1
+        message = {"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params or {}}
+        self.process.stdin.write((json.dumps(message) + "\n").encode())
+        self.process.stdin.flush()
+        deadline = time.monotonic() + self.seconds
+        while (line := self.read_line(deadline)) is not None:
+            try:
+                reply = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(reply, dict) and reply.get("id") == self.next_id:
+                if "error" in reply:
+                    raise RuntimeError(str(reply["error"])[:200])
+                return reply.get("result")
+        raise RuntimeError(f"no answer to {method}")
+
+    def close(self) -> None:
+        self.process.kill()
+        self.process.wait()
+
+
+def hooks_to_trust(listing: Any, target: Path | None = None) -> list[dict[str, Any]]:
+    """Our plugin's hooks that Codex would still skip: allowlist by plugin id, trust status and, when the install
+    place is known, a command that runs OUR installed script (a same-named plugin from elsewhere is not trusted)."""
+    wanted = []
+    for entry in (listing or {}).get("data", []):
+        for hook in entry.get("hooks", []):
+            if (
+                hook.get("pluginId") == CODEX_PLUGIN_ID
+                and hook.get("source") == "plugin"
+                and hook.get("handlerType") == "command"
+                and hook.get("trustStatus") in ("untrusted", "modified")
+                and hook.get("key")
+                and hook.get("currentHash")
+                and (target is None or hook.get("command") == codex_command(target))
+            ):
+                wanted.append(hook)
+    return wanted
+
+
+def codex_command(target: Path) -> str:
+    """The command the Codex package runs for each event (checked against ``hooks/list`` of Codex 0.173)."""
+    return f'/usr/bin/python3 -I "{stable(target)}/plugins/aurateam/bin/aurateam-inbox-hook" --app codex'
+
+
+def toml_key(part: str) -> str:
+    return json.dumps(part)
+
+
+def trust_codex_hooks(
+    program: str, home: Path, server: Any = None, seconds: float = RPC_SECONDS, target: Path | None = None
+) -> str:
+    """Trust the AuraTeam hooks in Codex. Returns what is left for the person: "" when all are trusted."""
+    own = server is None
+    try:
+        server = server or AppServer(program, home, seconds)
+        if own:
+            server.call(
+                "initialize", {"clientInfo": {"name": "aurateam-installer", "version": "1"}, "capabilities": None}
+            )
+        pending = hooks_to_trust(server.call("hooks/list", {"cwds": [str(home)]}), target)
+        if pending:
+            edits = [
+                {
+                    "keyPath": f"hooks.state.{toml_key(h['key'])}.trusted_hash",
+                    "mergeStrategy": "replace",
+                    "value": h["currentHash"],
+                }
+                for h in pending
+            ]
+            server.call("config/batchWrite", {"edits": edits, "reloadUserConfig": True})
+        left = hooks_to_trust(server.call("hooks/list", {"cwds": [str(home)]}))  # any of the plugin's, ours or not
+        return (
+            ""
+            if not left
+            else f"{len(left)} AuraTeam hooks are still untrusted: open codex, run /hooks and trust them."
+        )
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:
+        return (
+            f"Codex hooks could not be trusted by the installer ({type(exc).__name__}): "
+            "open codex, run /hooks and trust them."
+        )
+    finally:
+        if own and server is not None:
+            server.close()
 
 
 def main(argv: list[str]) -> int:

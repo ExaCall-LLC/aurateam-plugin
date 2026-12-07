@@ -233,7 +233,8 @@ def whoami(bins: Path) -> str:
     found = hook.user_key()
     if not found:
         return "no key yet"
-    server = bridge.Bridge(found[1])
+    server = bridge.Bridge()
+    server.key = found[1]  # the person's own key, whatever folder the installer runs in
     replies: list[Any] = []
     server.write = replies.append
     version = {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "installer", "version": "1"}}
@@ -302,9 +303,10 @@ def install(mac: Mac, ask: Callable[[str], bool]) -> int:
             state[app] = {**record, "target": str(target)}
             save_state(mac, state)  # before registering: a half-done app can still be uninstalled
             notes = installer.register(app, target, program=apps[app][0], home=mac.home, offer=False)
-            if notes:
-                state[app].update(notes)
-                save_state(mac, state)
+            if app == "codex":
+                state[app]["codex_hooks_untrusted"] = bool(notes.get("codex_hooks_untrusted"))
+            state[app].update({k: v for k, v in notes.items() if k != "codex_hooks_untrusted"})
+            save_state(mac, state)
             done.append(app)
         except SystemExit as exc:
             failed.append(f"{NAMES[app]}: {exc}")
@@ -341,23 +343,22 @@ def report(mac: Mac, done: list[str], failed: list[str], left: list[str], connec
     for line in failed:
         print(f"NOT set up: {line}")
     print(f"Connection to AuraTeam: {connection}")
-    print("\nLeft for you:")
-    if "codex" in done:
-        print("  - Codex: open it, run /hooks and trust the AuraTeam hooks.")
-    if done:
-        open_now = running_apps(mac, done)
-        if open_now:
-            print(f"  - Restart {', '.join(NAMES[a] for a in open_now)}: running now, still on what it started with.")
-        cli = bin_dir(done[0], destination(mac, done[0])) / "aurateam"
-        print('  - Connect each project folder: ask the agent to "aurateam init" there, or run one of:')
-        print(f'      cd <folder> && {PYTHON} -I "{cli}" init --link <project>')
-        print(f'      cd <folder> && {PYTHON} -I "{cli}" init --create <new-project>')
-    if "antigravity" in done:
-        print('  - Antigravity: in each connected folder, "aurateam antigravity connect".')
-    for label in left:
-        print(f"  - Earlier setup still there: {label}")
+    needs: list[str] = []
+    if "codex" in done and (load_state(mac).get("codex") or {}).get("codex_hooks_untrusted"):
+        needs.append("Codex: open it, run /hooks and trust the AuraTeam hooks (the installer could not).")
+    open_now = running_apps(mac, done) if done else []
+    if open_now:
+        needs.append(f"Restart {', '.join(NAMES[a] for a in open_now)}: running now, still on what it started with.")
+    needs.extend(f"Earlier setup still there: {label}" for label in left)
     if connection == "no key yet":
-        print("  - Log in: run this installer again, or `aurateam login` (with a Studio key: `login --paste`).")
+        needs.append("Log in: run this installer again, or `aurateam login` (with a Studio key: `login --paste`).")
+    print("\nLeft for you:" if needs else "\nNothing is left for you to do.")
+    for line in needs:
+        print(f"  - {line}")
+    if done:
+        cli = bin_dir(done[0], destination(mac, done[0])) / "aurateam"
+        print('\nTo connect a project folder: ask the agent "aurateam init" there (one confirmation), or run')
+        print(f'      cd <folder> && {PYTHON} -I "{cli}" init')
 
 
 def uninstall(mac: Mac, dry_run: bool) -> int:
@@ -388,6 +389,8 @@ def uninstall(mac: Mac, dry_run: bool) -> int:
                         raise
                 if record.get("claude_settings_fallback"):
                     installer.remove_from_claude_settings(mac.home, target)
+                if app == "claude-code" and record.get("claude_watcher_hook"):
+                    installer.remove_watcher_hook(mac.home)
             elif app == "opencode":
                 entry = opencode_entry(mac)
                 if entry.is_file() and entry.read_text() == installer.opencode_entry_text(target):

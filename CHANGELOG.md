@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0
+
+- `aurateam init` connects a folder in one step, with one confirmation: it creates the project (named after the
+  folder itself, made unique among your projects) or links the one you name, writes `.aurateam`, trusts the folder,
+  copies the folder's CLAUDE.md and Claude Code memories into the project, fills the project's empty description
+  (package metadata, README or CLAUDE.md) and facts (repository without credentials, default branch, folder, app,
+  connection date), and sets up the app. `aurateam init --list` shows the projects to pick from.
+- The tools work in the session you are in: the MCP bridge looks at the folder's connection for every request and
+  tells the app when it changes. No new session is needed after `init`.
+- Claude Code: the installer also adds the mail watcher to `~/.claude/settings.json` (merged, safe to repeat; the
+  uninstall removes it), so an idle session is woken by new mail.
+- Codex: the installer trusts the plugin's hooks itself; you no longer open `/hooks`. If it cannot, it says so.
+- The installer's final report lists only what needs you.
 
 ## 0.3.0
 

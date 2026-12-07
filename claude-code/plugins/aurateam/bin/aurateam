@@ -3,8 +3,9 @@
 
   aurateam login                      sign in in your browser: your own key goes straight into the macOS Keychain
   aurateam login --paste              the fallback: paste a key made in Studio into a hidden box
-  aurateam init [--create S | --link S] [--name N] [--role R] [--no-import]
-                                      connect this folder to a project (no option: show the projects to pick from)
+  aurateam init [--create S | --link S] [--name N] [--role R] [--no-import] [--list]
+                                      connect this folder to a project, all in one go (no option: a new project named
+                                      after this folder, made unique; --list shows the projects to pick from)
   aurateam project [SLUG]             show or change this folder's project
   aurateam role [NAME | none]         list the project's roles, or take one for this session and folder
   aurateam trust [add | remove | list]
@@ -559,14 +560,115 @@ def git(folder: Path, *args: str) -> str:
     return done.stdout.strip() if done.returncode == 0 else ""
 
 
+HOST_APPS = (
+    ("CLAUDECODE", "claude-code"),
+    ("CLAUDE_CODE_SESSION_ID", "claude-code"),
+    ("CODEX_THREAD_ID", "codex"),
+    ("CODEX_SANDBOX", "codex"),
+    ("OPENCODE", "opencode"),
+    ("ANTIGRAVITY_AGENT", "antigravity"),
+)
+
+
+def host_app() -> str:
+    """The coding app that runs this command (by the markers it sets), else ``terminal``."""
+    for name, app in HOST_APPS:
+        if os.environ.get(name):
+            return app
+    return "terminal"
+
+
+DESCRIPTION_MAX = 500
+README_NAMES = ("README.md", "README.markdown", "README.rst", "README.txt", "README")
+
+
+def clean_line(text: str) -> str:
+    text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)  # links and badges keep their text
+    text = re.sub(r"<[^>]+>|[`*_]", "", text)
+    return " ".join(text.split())
+
+
+def paragraph(text: str) -> str:
+    """The first real paragraph of a Markdown or text file: no headings, badges, rules, tables, code or quotes."""
+    block: list[str] = []
+    fenced = False
+    text = re.sub(r"<!--.*?(-->|\Z)", "", text, flags=re.S)  # comments, also over several lines
+    text = re.sub(r"\A---[ \t]*\n.*?\n(---|\.\.\.)[ \t]*(\n|\Z)", "", text, flags=re.S)  # YAML front matter
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith(("```", "~~~")):
+            fenced = not fenced
+            continue
+        keep = line and not fenced and not re.match(r"^(#|>|\||[-=*_]{3,}$|<!--|\[!\[|!\[|\.\.|[-*+] )", line)
+        cleaned = clean_line(line) if keep else ""
+        if cleaned and len(cleaned) > 1:
+            block.append(cleaned)
+        elif block:
+            break
+    return " ".join(block)
+
+
+def read_small(folder: Path, name: str, limit: int = 200_000) -> str:
+    path = folder / name
+    if not own_file(folder, path):
+        return ""
+    try:
+        return path.read_text(errors="replace")[:limit]
+    except OSError:
+        return ""
+
+
+def package_description(folder: Path) -> str:
+    """``description`` of package.json, or of pyproject.toml's [project] table."""
+    try:
+        value = json.loads(read_small(folder, "package.json") or "null")
+        if isinstance(value, dict) and isinstance(value.get("description"), str):
+            return clean_line(value["description"])
+    except ValueError:
+        pass
+    table = re.search(r"^\[project\]\s*$(.*?)(?=^\[|\Z)", read_small(folder, "pyproject.toml"), re.S | re.M)
+    found = re.search(r'^description\s*=\s*"((?:[^"\\]|\\.)*)"', table.group(1), re.M) if table else None
+    return clean_line(found.group(1)) if found else ""
+
+
+def detect_description(folder: Path) -> str:
+    """Package metadata first (the author's own one-liner), then the README's first paragraph, then CLAUDE.md's."""
+    found = package_description(folder)
+    for name in README_NAMES:
+        found = found or paragraph(read_small(folder, name))
+    found = found or paragraph(read_small(folder, "CLAUDE.md"))
+    return found[:DESCRIPTION_MAX].rstrip()
+
+
+def safe_remote(url: str) -> str:
+    """A git remote without anything that could be a credential: no query or fragment, and nothing up to the LAST ``@``
+    (a password may hold ``@``, ``:`` or ``/``), whatever the form of the remote (a web URL with a user and
+    password, an ssh URL with a port, or the short scp form). Capped in length."""
+    url = re.split(r"[?#]", url.strip(), maxsplit=1)[0]
+    scheme = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", url)
+    head = scheme.group(0) if scheme else ""
+    rest = url[len(head) :]
+    if not head:  # the short scp form: `user:pw@host:path`
+        rest = rest.rsplit("@", 1)[-1]
+    else:
+        authority, slash, path = rest.partition("/")
+        plain = re.fullmatch(r"[\w.-]+(:\d+)?|\[[0-9A-Fa-f:.]+\](:\d+)?", authority)
+        if "@" in authority:  # credentials live in the authority only: an `@` in the path stays
+            rest = authority.rsplit("@", 1)[-1] + slash + path
+        elif not plain and "@" in rest:  # a `/` inside a password put the `@` after the first slash
+            rest = rest.rsplit("@", 1)[-1]
+    return (head + rest)[:300]
+
+
 def folder_metadata(folder: Path) -> dict[str, str]:
-    """Facts about the folder for a new project (remote URLs lose any user:password@)."""
+    """Facts about the folder for a project (remote URLs lose any user:password@)."""
     meta = {
         "local_folder": str(folder).replace(str(hook.user_home()), "~", 1),
+        "host_app": host_app(),
         "connected_by": "aurateam-plugin",
         "connected_at": datetime.date.today().isoformat(),
     }
-    remote = re.sub(r"//[^/@]+@", "//", git(folder, "remote", "get-url", "origin"))
+    remote = safe_remote(git(folder, "remote", "get-url", "origin"))
     if remote:
         meta["repo"] = remote
     branch = git(folder, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").removeprefix("origin/")
@@ -672,37 +774,115 @@ def memory_note(slug: str) -> str:
     )
 
 
+def unique_slug(base: str, taken: set[str]) -> str:
+    """``base``, or ``base-2``, ``base-3``… the first that no project of the account has."""
+    base = base[:90]  # room for a number: the suffix is never cut off
+    slug, number = base, 2
+    while slug in taken:
+        slug = f"{base}-{number}"
+        number += 1
+    return slug
+
+
+def own_key() -> str:
+    """The person's own key, or a Stop that says to log in. Nothing is sent anywhere."""
+    env = hook.dev_setting("AURATEAM_API_KEY")
+    found: tuple[str, str] | None = ("AURATEAM_API_KEY", env) if env else hook.user_key()
+    if not found:
+        raise Stop("No AuraTeam key on this machine yet: run `aurateam login`.")
+    return found[1]
+
+
+def quiet_slugs(folder: Path) -> dict[str, dict[str, Any]] | None:
+    """The account's projects by slug, only to choose a free name and word the question: never printed. Only in a
+    folder that may use the person's key; elsewhere the answer comes after their yes."""
+    return {str(p.get("slug")): p for p in projects(own_key())} if may_use_account(folder) else None
+
+
+def fill_empty(key: str, project: dict[str, Any], folder: Path) -> list[str]:
+    """An existing project gets the description and folder facts it lacks. What it already has is never changed."""
+    changes: dict[str, Any] = {}
+    if not str(project.get("description") or "").strip():
+        found = detect_description(folder)
+        if found:
+            changes["description"] = found
+    have = project.get("metadata") if isinstance(project.get("metadata"), dict) else {}
+    wanted = folder_metadata(folder)
+    missing = {k: v for k, v in wanted.items() if have.get(k) in (None, "", [], {})}
+    if missing:
+        changes["metadata"] = {**have, **missing}
+    if not changes:
+        return []
+    body = {**changes, "expected_version": project.get("version")}
+    status, payload = api(key, "PATCH", project_url(str(project["slug"])), body)
+    if status not in (200, 201):
+        return [f"description and facts not filled ({error_text(status, payload)})"]
+    said = []
+    if "description" in changes:
+        said.append("filled the empty description")
+    if missing:
+        said.append("filled empty facts: " + ", ".join(sorted(missing)))
+    return said
+
+
 def cmd_init(args: argparse.Namespace) -> None:
+    """Connect this folder, all in one go: the project (new, or the one named), ``.aurateam``, binding and trust, the
+    memory, the description and facts, and the app's own setup. One confirmation, nothing else to type."""
     folder = current_folder(args)
-    slug = args.create or args.link
-    here = connected(folder)
-    if not slug:
+    if args.list:
         source, key = account_key(folder)
-        rows = projects(key)
+        here = connected(folder)
         if here:
             print(f"{folder} is already connected to project '{here[1]}' (from {here[0] / '.aurateam'}).")
         print(f"Projects your key ({source}) can see:")
-        print_projects(rows)
-        print(f"\nThen: `aurateam init --link <slug>`, or `aurateam init --create {default_slug(folder)}` for a new one.")
+        print_projects(projects(key))
+        print(f"\nThen: `aurateam init --link <slug>`, or just `aurateam init` for a new one named {default_slug(folder)}.")
         return
+    explicit = args.create or args.link
+    here = connected(folder)
+    own_marker = here[1] if here and here[0] == folder else None  # this very folder already names a project
+    if own_marker and not explicit and hook.bindings().get(str(folder.resolve())) != own_marker:
+        # A cloned repository can carry any `.aurateam`: its claim is never taken as the person's choice.
+        raise Stop(
+            f"This folder's own .aurateam names the project '{own_marker}', but you have not connected or trusted "
+            f"it here. If you mean that project: `aurateam init --link {own_marker}`; for a new one: "
+            f"`aurateam init --create <name>` (it replaces that file)."
+        )
+    slug = explicit or own_marker
+    own_key()  # logged in? (before anything is asked)
+    known = quiet_slugs(folder)
+    auto = not slug
+    if auto:
+        slug = unique_slug(default_slug(folder), set(known or {}))
     if not hook.SLUG_RE.match(slug):
         raise Stop("A project slug here is lowercase letters, digits and '-'.")
     if args.role and not hook.ROLE_RE.match(args.role):
         raise Stop("A role name is 2 to 63 lowercase letters, digits and '-', starting with a letter.")
     check_trustable(folder)
+    creating = bool(args.create) or auto or (not args.link and known is not None and slug not in known)
+    description = detect_description(folder)
     importing = not args.no_import
     memories = len(memory_files(folder)) if importing else 0
+    app = host_app()
     plan = [
-        f"Connect this folder to the AuraTeam project '{slug}'{' (new)' if args.create else ''}:",
+        f"Connect this folder to the AuraTeam project '{slug}'{' (new)' if creating else ' (existing)'}"
+        f"{' (its .aurateam, which you connected here earlier)' if own_marker and not explicit else ''}:",
         str(folder),
         "",
         "• write .aurateam and a note in CLAUDE.md",
         "• TRUST the folder: its role and key files are honoured and agents there may use your own key",
+        "• fill the project's empty description and facts (repository, branch, folder, app) from this folder",
     ]
+    if description:
+        plan.append(f"  description: {description[:200]}")
+    if creating and (args.name or args.workspace):
+        plan.append(f"• name '{args.name or folder.name}'" + (f", workspace {args.workspace}" if args.workspace else ""))
     if importing:
         plan.append(f"• copy CLAUDE.md and {memories} local memories into the project (nothing there is overwritten)")
     if sys.platform == "darwin" and not hook.keychain(f"aurateam-{slug}-project-key", hook.account()):
         plan.append(f"• make a key for this project only, if yours may (role member; {', '.join(PROJECT_KEY_SCOPES)})")
+    if app == "antigravity":
+        plan.append("• give Antigravity the project's tools in this folder")
     if args.role:
         plan.append(f"• use the role '{args.role}' here (created if the project has none by that name)")
     if folder_claims(folder):
@@ -710,18 +890,27 @@ def cmd_init(args: argparse.Namespace) -> None:
     if not confirm("\n".join(plan), "Connect"):
         raise Stop("Cancelled: nothing changed.")
     _, key = account_key(folder, confirmed=True)
-    project = next((p for p in projects(key) if p.get("slug") == slug), None)
+    rows = projects(key)
+    if auto:  # the name was only provisional where the list could not be read before the question
+        slug = unique_slug(default_slug(folder), {str(p.get("slug")) for p in rows})
+    project = next((p for p in rows if p.get("slug") == slug), None)
     if args.link and not project:
-        raise Stop(f"No project '{slug}' for your key. Pick one from `aurateam init`, or use --create.")
+        raise Stop(f"No project '{slug}' for your key. Pick one from `aurateam init --list`, or leave --link out.")
     if args.create and project:
         raise Stop(f"Project '{slug}' already exists: use `aurateam init --link {slug}`.")
     done = []
-    if args.create:
+    if project is None:
         body: dict[str, Any] = {"slug": slug, "name": args.name or folder.name, "metadata": folder_metadata(folder)}
+        if description:
+            body["description"] = description
         if args.workspace:
             body["workspace_id"] = args.workspace
         project = must(key, "POST", "/v1/projects", body)
         done.append(f"created project {slug}")
+        if description:
+            done.append("filled the description from this folder")
+    else:
+        done.extend(fill_empty(key, project, folder))
     assert project is not None
     done.append(ensure_project_key(key, slug, project))
     write_file(folder / ".aurateam", slug + "\n")
@@ -740,15 +929,18 @@ def cmd_init(args: argparse.Namespace) -> None:
             done.append("added a note to CLAUDE.md (not committed)")
     if args.role:
         _, own = project_key(folder, slug)
-        known = must(own, "GET", project_url(slug, "/roles")) or []
-        if not any(r.get("slug") == args.role for r in known):
+        known_roles = must(own, "GET", project_url(slug, "/roles")) or []
+        if not any(r.get("slug") == args.role for r in known_roles):
             must(key, "PUT", project_url(slug, f"/roles/{args.role}"), {"description": f"{args.role} of {slug}"})
             done.append(f"created the role {args.role}")
         done.extend(take_role(folder, folder, slug, args.role, args.session))
+    if app == "antigravity":
+        antigravity_connect(folder, confirmed=True)
+        done.append("gave Antigravity the project's tools in this folder")
     print(f"Connected {folder} to project '{slug}':")
     for line in done:
         print(f"  • {line}")
-    print("Start a new session here: it registers by itself and gets its mail.")
+    print("The project's tools work in this session already. Mail starts with your next message.")
 
 
 def cmd_project(args: argparse.Namespace) -> None:
@@ -988,7 +1180,7 @@ def through_pointer(path: Path) -> Path:
     return Path(*parts[:at], parts[at + 1], *parts[at + 3 :])
 
 
-def antigravity_connect(folder: Path) -> None:
+def antigravity_connect(folder: Path, confirmed: bool = False) -> None:
     """A plugin inside the workspace: Antigravity starts its server there, so the folder's own project and the usual
     key rules apply. The server Antigravity runs for all workspaces has no folder and therefore no key."""
     root, slug = need_project(folder)
@@ -998,7 +1190,7 @@ def antigravity_connect(folder: Path) -> None:
     for part in (root / ".agents", root / ".agents" / "plugins", target):
         if part.is_symlink():
             raise Stop(f"{part} is a link: not writing through it.")
-    if not confirm(f"Give Antigravity the AuraTeam tools of project '{slug}' in this folder?\n\n{root}", "Add"):
+    if not confirmed and not confirm(f"Give Antigravity the AuraTeam tools of project '{slug}' in this folder?\n\n{root}", "Add"):
         raise Stop("Cancelled: nothing changed.")
     target.mkdir(parents=True, exist_ok=True)
     server = {"type": "stdio", "command": "/usr/bin/python3", "args": ["-I", str(through_pointer(HERE) / "aurateam-mcp")]}
@@ -1035,6 +1227,7 @@ def parser() -> argparse.ArgumentParser:
     init.add_argument("--workspace", help="workspace id (needed only with an organisation-wide key)")
     init.add_argument("--role")
     init.add_argument("--no-import", action="store_true")
+    init.add_argument("--list", action="store_true", help="only show the projects to pick from")
     init.set_defaults(run=cmd_init)
     project = sub.add_parser("project", parents=[shared])
     project.add_argument("slug", nargs="?")
